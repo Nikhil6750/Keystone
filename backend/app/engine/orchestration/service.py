@@ -75,9 +75,10 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -479,11 +480,37 @@ class EndToEndOrchestrationService:
             learning_event_ids,
             execution_id,
         )
+        unresolved_tasks = sorted(
+            task.key
+            for task in plan.tasks
+            if self._task_execution_statuses.get(task.key) != StepStatus.SUCCEEDED
+        )
+        # `aggregated` only covers tasks that produced a verification result.
+        # If a required task never completed, a "passed" aggregate describes
+        # a narrower scope than the goal -- never present it as the verdict.
+        scope_incomplete = bool(unresolved_tasks) and (
+            aggregated is not None and aggregated.overall_status == VerificationStatus.PASSED
+        )
+        reported_verification_status = aggregated.overall_status if aggregated is not None else None
+        if scope_incomplete:
+            reported_verification_status = VerificationStatus.INCONCLUSIVE
+            warnings.append(
+                "verification covered only completed tasks; unresolved required tasks: "
+                + ", ".join(unresolved_tasks)
+            )
+            issue_codes.append("REQUIRED_TASKS_UNRESOLVED")
         await self._emit(
             execution_id,
             OrchestrationEventType.VERIFICATION_COMPLETED,
             verification_status=(
-                aggregated.overall_status.value if aggregated is not None else None
+                reported_verification_status.value
+                if reported_verification_status is not None
+                else None
+            ),
+            message=(
+                f"incomplete: unresolved required tasks: {', '.join(unresolved_tasks)}"
+                if scope_incomplete
+                else None
             ),
         )
         if recovery_used:
@@ -554,12 +581,17 @@ class EndToEndOrchestrationService:
             issue_codes=issue_codes,
             selected_agent_types=selected_agent_types,
             attempt_count=attempt_count,
-            verification_status=aggregated.overall_status if aggregated is not None else None,
+            verification_status=reported_verification_status,
             recovery_used=recovery_used,
-            recovery_action=recovery_action,
+            # An ACCEPT on a partial scope was never a real recovery decision.
+            recovery_action=None if scope_incomplete else recovery_action,
             learning_event_ids=all_learning_event_ids,
             retrieval_feedback_recorded=retrieval_feedback_recorded,
         )
+        if scope_incomplete:
+            # The quality run describes only the tasks that completed; it must
+            # not read as a verdict on the whole (unfinished) goal.
+            result = replace(result, quality_verdict_status=None)
         self._project_engineering_intelligence(final_workflow.id, step_to_task)
         await self._emit_execution_completed(execution_id, result)
         return result
@@ -1614,9 +1646,21 @@ class EndToEndOrchestrationService:
             return OrchestrationOutcome.RECOVERY_EXHAUSTED
         return OrchestrationOutcome.VERIFICATION_FAILED
 
-    @staticmethod
-    def _count_attempts(workflow: Workflow) -> int:
-        return sum(len(step.attempts) for step in workflow.steps)
+    def _count_attempts(self, workflow: Workflow) -> int:
+        """Real attempts across every step. Steps run on independent worker
+        DB sessions, so `workflow.steps[*].attempts` on this session can be a
+        stale (empty) snapshot -- count from the database instead."""
+        step_ids = [step.id for step in workflow.steps]
+        if not step_ids:
+            return 0
+        return int(
+            self._db.scalar(
+                select(func.count())
+                .select_from(StepAttempt)
+                .where(StepAttempt.step_id.in_(step_ids))
+            )
+            or 0
+        )
 
     def _result(
         self,

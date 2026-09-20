@@ -110,6 +110,24 @@ def _classify_failed_attempt(
         return AgentExecutionStatus.FAILED, FailureCategory.UNKNOWN
 
 
+_MAX_FAILURE_REASON_CHARS = 200
+
+
+def _safe_failure_reason(exc: BaseException) -> str:
+    """One short, single-line, observable-only reason for a failed step.
+
+    `StepExecutionError` / `CircuitBreakerOpenError` messages are authored by
+    Keystone's own adapters and engine (adapter stderr is already sanitized
+    and bounded by `process_runner`); anything else could carry arbitrary
+    content, so it gets a fixed generic reason instead of `str(exc)`."""
+    if isinstance(exc, StepExecutionError | CircuitBreakerOpenError):
+        text = " ".join(str(exc).split())
+        if len(text) > _MAX_FAILURE_REASON_CHARS:
+            text = text[: _MAX_FAILURE_REASON_CHARS - 3] + "..."
+        return text or type(exc).__name__
+    return "unexpected internal error during step execution"
+
+
 def _ensure_json_compatible(output: Any) -> dict[str, Any]:
     if not isinstance(output, dict):
         raise StepExecutionError(
@@ -334,11 +352,24 @@ class WorkflowEngine:
         step_meta: dict[str, dict[str, Any]] = {}
 
         if task_nodes is not None:
+            claimed_step_ids: set[str] = set()
             for node in task_nodes:
                 task_key = node.to_task_spec().key
+                # A compiled workflow step is named after its task's *title*
+                # (`compile_workflow_create`), never its key ("T1"), so match
+                # on the title too -- otherwise no node ever binds to its real
+                # step and every task's `depends_on` is silently lost.
                 matching_step = next(
-                    (s for s in steps if s.name == task_key or s.id == node.task_id), None
+                    (
+                        s
+                        for s in steps
+                        if s.id not in claimed_step_ids
+                        and (s.name in (task_key, node.title) or s.id == node.task_id)
+                    ),
+                    None,
                 )
+                if matching_step is not None:
+                    claimed_step_ids.add(matching_step.id)
                 step_id = matching_step.id if matching_step else node.task_id
                 ownership = getattr(
                     node.target_files_ownership, "value", str(node.target_files_ownership)
@@ -432,11 +463,30 @@ class WorkflowEngine:
                             pending_steps.pop(step_id, None)
                             failed_keys.add(meta["task_key"])
                             failed_keys.add(step_id)
+                            # Never ran: `SKIPPED` (the only terminal state a
+                            # PENDING step may reach without running).
                             with self._db_lock:
                                 workflow_service.transition_step(
-                                    self._db, step.id, StepStatus.FAILED
+                                    self._db, step.id, StepStatus.SKIPPED
                                 )
                             failed_step_encountered = True
+                            blocked_by = sorted(
+                                d
+                                for d in deps
+                                if d in failed_keys
+                                or any(s.id == d for s in steps if s.id in failed_keys)
+                            )
+                            await _emit_event(
+                                OrchestrationEventType.STEP_FAILED,
+                                workflow_id=workflow.id,
+                                task_key=meta["task_key"],
+                                agent_id=step.agent_type,
+                                status="skipped",
+                                reason_category="dependency_failed",
+                                message="not run: required task failed ("
+                                + ", ".join(blocked_by)
+                                + ")",
+                            )
                         else:
                             if last_waiting_reasons.get(step_id) != "dependency":
                                 last_waiting_reasons[step_id] = "dependency"
@@ -620,6 +670,10 @@ class WorkflowEngine:
                             agent_id=step.agent_type,
                             attempt_number=1,
                             status="failed",
+                            reason_category=getattr(exc, "error_type", None)
+                            if isinstance(exc, StepExecutionError)
+                            else "unexpected_error",
+                            message=_safe_failure_reason(exc),
                         )
 
             if failed_step_encountered or len(completed_keys) < len(steps):

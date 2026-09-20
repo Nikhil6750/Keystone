@@ -65,7 +65,9 @@ def test_compile_workflow_create_raises_for_unrouted_task() -> None:
 def test_compile_workflow_create_carries_input_payload() -> None:
     plan = _plan([_task("a", input_payload={"x": 1})])
     workflow_create = compile_workflow_create(plan, {"a": "claude_code"})
-    assert workflow_create.steps[0].input_payload == {"x": 1}
+    # The task's own payload is preserved verbatim; the compiler only adds
+    # the scheduler's dependency-tracking keys.
+    assert workflow_create.steps[0].input_payload == {"x": 1, "task_key": "a", "depends_on": []}
 
 
 def test_compile_workflow_create_is_deterministic() -> None:

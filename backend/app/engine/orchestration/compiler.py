@@ -89,7 +89,15 @@ def compile_workflow_create(
                 name=task.name,
                 position=position,
                 agent_type=agent_type,
-                input_payload=dict(task.input_payload),
+                # `task_key`/`depends_on` are what `WorkflowEngine`'s async
+                # scheduler reads to enforce dependencies (a step's name is
+                # its title, never its key); without them every step looks
+                # independent and a task runs even if its prerequisite failed.
+                input_payload={
+                    **task.input_payload,
+                    "task_key": task.key,
+                    "depends_on": list(task.depends_on),
+                },
                 max_attempts=max_attempts,
             )
         )

@@ -225,6 +225,8 @@ class Renderer:
     saw_final_conflict: bool = False
     saw_worktree_fallback: bool = False
     step_status: dict[str, str] = field(default_factory=dict)
+    titles: dict[str, str] = field(default_factory=dict)
+    title_loader: object | None = None  # callable(workflow_id) -> {task_key: title}
     assignments: dict[str, str] = field(default_factory=dict)
     _seen: set[int] = field(default_factory=set)
 
@@ -258,13 +260,18 @@ class Renderer:
         elif kind == "workflow.started":
             self.say("Executing workflow...")
         elif kind == "step.started":
-            self.say(f"  [run]  {task} ({agent})")
+            self.say(f"  [run]  {self._name(task)} ({agent})")
         elif kind == "step.completed":
             self.step_status[task or "?"] = "completed"
-            self.say(f"  [done] {task} ({agent})")
+            self.say(f"  [done] {self._name(task)} ({agent})")
         elif kind == "step.failed":
             self.step_status[task or "?"] = "failed"
-            self.say(f"  [FAIL] {task} ({agent})")
+            if event.status == "skipped":
+                self.say(f"  [SKIP] {self._name(task)} ({agent})")
+            else:
+                self.say(f"  [FAIL] {self._name(task)} ({agent})")
+            if event.message:
+                self.say(f"         reason: {event.message}")
         elif kind == "file.activity":
             who = f" ({agent})" if agent else ""
             self.say(f"         file {event.activity or 'change'}: {event.relative_path}{who}")
@@ -295,6 +302,8 @@ class Renderer:
             self.say("Verifying / running quality checks...")
         elif kind == "verification.completed":
             self.say(f"  verification: {event.verification_status or 'n/a'}")
+            if event.message:
+                self.say(f"    {event.message}")
         elif kind == "recovery.started":
             if event.previous_agent_id or event.new_agent_id:
                 self.say(
@@ -310,7 +319,12 @@ class Renderer:
         elif kind == "execution.failed":
             self.say(f"EXECUTION ERROR: {event.status or 'unexpected failure'}")
 
+    def _name(self, task_key: str | None) -> str:
+        return self.titles.get(task_key or "", task_key or "?")
+
     def _print_plan(self, workflow_id: str | None) -> None:
+        if callable(self.title_loader) and workflow_id:
+            self.titles.update(self.title_loader(workflow_id))
         self.say()
         self.say("Plan:")
         loader = self.plan_loader
@@ -320,6 +334,25 @@ class Renderer:
         for line in lines:
             self.say(line)
         self.say()
+
+
+def load_task_titles(workflow_id: str) -> dict[str, str]:
+    """`{task_key: title}` from the persisted workflow (real planner output)."""
+    from app.database.session import SessionLocal
+    from app.services import workflow_service
+
+    db = SessionLocal()
+    try:
+        workflow = workflow_service.get_workflow(db, workflow_id)
+        if workflow is None:
+            return {}
+        return {
+            str(step.input_payload["task_key"]): step.name
+            for step in workflow.steps
+            if step.input_payload and step.input_payload.get("task_key")
+        }
+    finally:
+        db.close()
 
 
 def load_plan_lines(workflow_id: str) -> list[str]:
@@ -461,6 +494,7 @@ async def _run_async(
         renderer = Renderer(
             out=out,
             plan_loader=load_plan_lines,
+            title_loader=load_task_titles,
             isolation_requested=settings.worktree_isolation_enabled,
         )
         say("KEYSTONE")

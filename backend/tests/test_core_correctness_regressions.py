@@ -144,7 +144,10 @@ async def test_partial_passed_verification_cannot_hide_failed_tasks(
     result = await service.orchestrate(
         _request(str(tmp_path), goal="Create answer.py returning 42")
     )
-    assert result.verification_status.value == "passed"
+    # The aggregate only covered the tasks that completed: it must not be
+    # reported as an overall "passed" while a required task is unresolved.
+    assert result.verification_status.value != "passed"
+    assert "REQUIRED_TASKS_UNRESOLVED" in result.issue_codes
     assert result.outcome != OrchestrationOutcome.VERIFIED_SUCCESS
 
 

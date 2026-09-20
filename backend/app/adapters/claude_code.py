@@ -37,6 +37,22 @@ _AUTH_STATUS_TIMEOUT_SECONDS = 10.0
 _AUTH_STATUS_MAX_OUTPUT_CHARACTERS = 2000
 
 
+def _models_reported(parsed: dict[str, Any]) -> list[str]:
+    """Model ids Claude Code itself reported for this execution
+    (`modelUsage` keys), most expensive first -- the main model leads and any
+    small helper model follows. Empty when the runtime reported none."""
+    usage = parsed.get("modelUsage")
+    if not isinstance(usage, dict):
+        return []
+
+    def cost(name: str) -> float:
+        entry = usage.get(name)
+        value = entry.get("costUSD") if isinstance(entry, dict) else None
+        return float(value) if isinstance(value, int | float) else 0.0
+
+    return sorted((k for k in usage if isinstance(k, str) and k), key=cost, reverse=True)
+
+
 class ClaudeCodeAdapter(LocalCLIAdapter):
     """Executes workflow steps via the local `claude` CLI."""
 
@@ -67,6 +83,7 @@ class ClaudeCodeAdapter(LocalCLIAdapter):
             extra_metadata={
                 "provider_session_id": parsed.get("session_id"),
                 "duration_ms": parsed.get("duration_ms"),
+                "models_reported": _models_reported(parsed),
             },
         )
 

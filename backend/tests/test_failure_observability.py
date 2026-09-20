@@ -180,10 +180,10 @@ def test_cli_shows_failure_reason_and_skips_with_real_names() -> None:
         )
     )
     text = buf.getvalue()
-    assert "[FAIL]    T2 Build backend API" in text
+    assert "[FAIL]    T2 · Build backend API" in text
     assert "Agent: Codex" in text
     assert f"Reason: {_REASON}" in text
-    assert "[SKIP]    T4 Integrate" in text
+    assert "[SKIP]    T4 · Integrate" in text
     assert "Reason: not run: required task failed (T2)" in text
     assert renderer.step_status == {"T2": "failed", "T4": "failed"}
 
@@ -267,15 +267,15 @@ def test_cli_renders_reroute_health_and_second_attempt() -> None:
     )
     text = buf.getvalue()
     for expected in (
-        "[FAIL]    T1 Build frontend",
+        "[FAIL]    T1 · Build frontend",
         "Agent: Antigravity",
         "Reason: agent produced empty text output",
         "Agent health: Antigravity -> DEGRADED",
-        "[REROUTE] T1 Build frontend",
+        "[REROUTE] T1 · Build frontend",
         "From: Antigravity",
         "To: Claude Code",
         "Attempt: 2",
-        "[done]    T1 Build frontend",
+        "[DONE]    T1 · Build frontend",
     ):
         assert expected in text
     assert renderer.step_status == {"T1": "completed"}

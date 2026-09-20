@@ -266,7 +266,7 @@ def test_renderer_prints_only_what_events_say() -> None:
     renderer.handle(_event(OrchestrationEventType.STEP_STARTED, 1, task_key="T1", agent_id="codex"))
     renderer.handle(_event(OrchestrationEventType.STEP_STARTED, 1, task_key="T1", agent_id="codex"))
     text = buf.getvalue()
-    assert text.count("[run]     T1") == 1  # dedup by sequence
+    assert text.count("[RUN]     T1") == 1  # dedup by sequence
     assert "T2" not in text
 
 
@@ -308,7 +308,7 @@ async def test_cli_drives_real_orchestration_into_the_canonical_workspace(
     assert code == cli.EXIT_OK
     assert "VERIFIED_SUCCESS" in text
     # planner + routing + workflow + worktree + integration all really ran
-    assert "Analyzing goal" in text
+    assert "Planning..." in text
     assert "Plan:" in text and "planned-by-real-planner" in text
     assert "worktree ready for" in text
     assert "Integrated into your workspace." in text

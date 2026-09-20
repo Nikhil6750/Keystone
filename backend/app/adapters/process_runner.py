@@ -120,7 +120,7 @@ def _kill_process_tree(process: "subprocess.Popen[str]") -> None:
                 check=False,
             )
         else:
-            os.killpg(process.pid, signal.SIGKILL)
+            os.killpg(process.pid, signal.SIGKILL)  # type: ignore[attr-defined,unused-ignore]
     with contextlib.suppress(Exception):
         process.kill()
 
@@ -138,11 +138,8 @@ def _run_bounded(
 ) -> "subprocess.CompletedProcess[str]":
     """`subprocess.run(capture_output=True, text=True)` with a timeout that
     really terminates the whole process tree and never blocks afterwards."""
-    extra: dict[str, object] = (
-        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}  # type: ignore[attr-defined]
-        if os.name == "nt"
-        else {"start_new_session": True}
-    )
+    # Own process group (Windows) / session (POSIX) so the tree can be killed.
+    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
     process = subprocess.Popen(  # noqa: S603 - argv list, shell=False
         command,
         stdin=subprocess.PIPE if input is not None else stdin,
@@ -154,7 +151,8 @@ def _run_bounded(
         cwd=cwd,
         env=env,
         shell=shell,
-        **extra,  # type: ignore[arg-type]
+        creationflags=creationflags,
+        start_new_session=os.name != "nt",
     )
     try:
         stdout, stderr = process.communicate(input=input, timeout=timeout)

@@ -383,7 +383,11 @@ class EndToEndOrchestrationService:
             status=str(manager_outcome.manager_used),
         )
         if manager_outcome.fallback_used:
-            await self._emit(execution_id, OrchestrationEventType.MANAGER_FALLBACK)
+            await self._emit(
+                execution_id,
+                OrchestrationEventType.MANAGER_FALLBACK,
+                message=(manager_outcome.warnings[0] if manager_outcome.warnings else None),
+            )
 
         if not plan.tasks:
             result = self._result(

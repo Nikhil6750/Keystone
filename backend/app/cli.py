@@ -226,10 +226,13 @@ class Renderer:
     model_loader: object | None = None  # callable(workflow_id, task_key) -> list[str]
     model_defaults: dict[str, ModelInfo] = field(default_factory=dict)
     workflow_id: str | None = None
+    planner_name: str | None = None
     clock: Callable[[], float] = time.monotonic
     _started_at: dict[str, float] = field(default_factory=dict)
     _last_beat: dict[str, float] = field(default_factory=dict)
     _waiting: dict[str, str] = field(default_factory=dict)
+    _manager_attempted: bool = False
+    _manager_fell_back: bool = False
     _seen: set[int] = field(default_factory=set)
 
     def say(self, text: str = "") -> None:
@@ -245,9 +248,21 @@ class Renderer:
 
         if kind == "execution.started":
             self.say("Planning...")
+        elif kind == "manager.completed":
+            # `status` only says a manager model was *attempted*; whether it
+            # actually planned is decided by the absence of a fallback event.
+            self._manager_attempted = event.status == "True"
         elif kind == "manager.fallback":
-            self.say("  (no LLM manager available -- deterministic planner used)")
+            self._manager_fell_back = True
+            if self.planner_name:
+                detail = event.message or "no reason reported"
+                self.say(f"  {self.planner_name} did NOT plan: {detail}")
+                self.say("  (deterministic planner used instead)")
+            else:
+                self.say("  (no LLM manager available -- deterministic planner used)")
         elif kind == "planning.completed":
+            if self.planner_name and self._manager_attempted and not self._manager_fell_back:
+                self.say(f"  Planned by {self.planner_name} (live model call succeeded)")
             count = event.message.split("=")[-1] if event.message else "?"
             self.say(f"  {count} tasks created")
         elif kind == "routing.started":
@@ -692,6 +707,7 @@ async def _run_async(
             title_loader=load_task_titles,
             model_loader=load_reported_models,
             model_defaults={m.agent_type: m.model for m in resolution.members},
+            planner_name=planner_name if manager else None,
             isolation_requested=settings.worktree_isolation_enabled,
         )
         return await execute_and_render(

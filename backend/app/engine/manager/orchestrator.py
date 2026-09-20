@@ -166,9 +166,13 @@ class ManagerOrchestrator:
                     "using deterministic fallback"
                 )
             except ManagerError as exc:
-                warnings.append(
-                    f"manager model failed ({type(exc).__name__}); using deterministic fallback"
-                )
+                # `ManagerError` messages are fixed, documented-safe strings (an
+                # HTTP status / exception *type*, never a key, header or provider
+                # body -- see `app.integrations.nemotron.errors`), so the reason
+                # is surfaced instead of just the class name.
+                reason = " ".join(str(exc).split())[:200]
+                detail = f"{type(exc).__name__}: {reason}" if reason else type(exc).__name__
+                warnings.append(f"manager model failed ({detail}); using deterministic fallback")
 
         if response is not None:
             result = self._validator.validate(response, manager_request)

@@ -38,10 +38,16 @@ class AgentTimeoutError(AgentAdapterError):
 
 
 class AgentProcessError(AgentAdapterError):
-    """The CLI process exited non-zero or otherwise failed to run. Retryable."""
+    """The CLI process exited non-zero or otherwise failed to run. Retryable.
 
-    def __init__(self, message: str) -> None:
+    `stdout` carries the process's bounded stdout for a non-zero exit, for
+    adapter-level classification only (some CLIs -- Claude Code -- report
+    errors as a JSON result on stdout with an empty stderr). It is never
+    part of `str(exc)` and is never persisted or emitted."""
+
+    def __init__(self, message: str, *, stdout: str = "") -> None:
         super().__init__(message, error_code="AGENT_PROCESS_ERROR", retryable=True)
+        self.stdout = stdout
 
 
 class AgentOutputError(AgentAdapterError):

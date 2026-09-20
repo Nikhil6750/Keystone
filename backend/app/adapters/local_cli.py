@@ -20,7 +20,7 @@ from app.adapters.connection import (
     build_verification_prompt,
     new_verification_token,
 )
-from app.adapters.exceptions import AgentAdapterError, AgentOutputError
+from app.adapters.exceptions import AgentAdapterError, AgentOutputError, AgentProcessError
 from app.adapters.process_runner import ProcessResult, ProcessRunner
 from app.adapters.prompt_builder import PromptBuilder
 from app.adapters.types import PROMPT_PLACEHOLDER, CLIProfile, InputMode, OutputMode
@@ -46,8 +46,17 @@ class LocalCLIAdapter:
 
     def execute(self, request: StepExecutionRequest) -> dict[str, Any]:
         prompt = self._prompt_builder.build(request)
-        result = self._run_process(prompt, cwd=request.workspace_root)
+        try:
+            result = self._run_process(prompt, cwd=request.workspace_root)
+        except AgentProcessError as exc:
+            self._classify_failed_process(exc)
+            raise
         return self._build_result(result)
+
+    def _classify_failed_process(self, error: AgentProcessError) -> None:
+        """Hook: a provider whose CLI reports errors on stdout (with a
+        non-zero exit) may raise a more specific, actionable error here.
+        The default does nothing (the original `AgentProcessError` stands)."""
 
     def _run_process(self, prompt: str, *, cwd: str | None = None) -> ProcessResult:
         """Build the argument list/stdin from the profile and invoke the

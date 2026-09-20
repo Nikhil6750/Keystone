@@ -26,6 +26,7 @@ from app.adapters.exceptions import (
 logger = logging.getLogger(__name__)
 
 _STDERR_LIMIT = 300
+_ERROR_STDOUT_LIMIT = 20000
 _INHERITED_ENV_KEYS = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE")
 _CLEANUP_RETRY_ATTEMPTS = 5
 _CLEANUP_RETRY_BASE_DELAY_SECONDS = 0.1
@@ -263,7 +264,8 @@ class SubprocessRunner:
                 completed.returncode,
             )
             raise AgentProcessError(
-                f"'{executable}' exited with code {completed.returncode}: {stderr}"
+                f"'{executable}' exited with code {completed.returncode}: {stderr}",
+                stdout=stdout[:_ERROR_STDOUT_LIMIT],
             )
 
         return ProcessResult(exit_code=completed.returncode, stdout=stdout, stderr=stderr)

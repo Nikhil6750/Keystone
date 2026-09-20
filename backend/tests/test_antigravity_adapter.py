@@ -78,3 +78,60 @@ def test_never_labeled_as_gemini() -> None:
 
     assert result["agent_type"] == "antigravity"
     assert result["agent_type"] != "gemini"
+
+
+# --- execution-readiness probe (live-observed agy behaviour) -----------------
+
+
+class _ProbeRunner:
+    """Simulates agy: optionally denies the command, or writes the probe file
+    (the token is echoed inside the prompt the adapter sends)."""
+
+    def __init__(self, behaviour: str) -> None:
+        self.behaviour = behaviour
+
+    def run(self, executable, arguments, *, cwd=None, **kwargs):
+        import re
+        from pathlib import Path
+
+        from app.adapters.exceptions import AgentProcessError
+        from app.adapters.process_runner import ProcessResult
+
+        prompt = arguments[-1]
+        if "keystone_probe.txt" in prompt:
+            if self.behaviour == "denied":
+                raise AgentProcessError(
+                    "'agy' exited with code 1: Error: permission check failed for command"
+                )
+            token = re.search(r"write\('(.+?)'\)", prompt).group(1)
+            if self.behaviour == "writes":
+                (Path(cwd) / "keystone_probe.txt").write_text(token)
+            return ProcessResult(exit_code=0, stdout="DONE", stderr="")
+        token = re.search(r"exactly (KEYSTONE_\w+)", prompt).group(1)
+        return ProcessResult(exit_code=0, stdout=token, stderr="")
+
+
+def _agy(behaviour: str):
+    return AntigravityAdapter(_profile(), _ProbeRunner(behaviour), PromptBuilder(20000))
+
+
+def test_signed_in_but_permission_denied_is_not_execution_ready():
+    from app.adapters.connection import ConnectionStatus
+
+    status, reason = _agy("denied").verify_connection()
+    assert status is ConnectionStatus.VERIFICATION_FAILED
+    assert "not headless execution-ready" in reason
+
+
+def test_agent_claiming_done_without_the_file_is_not_execution_ready():
+    from app.adapters.connection import ConnectionStatus
+
+    status, _ = _agy("claims_only").verify_connection()
+    assert status is ConnectionStatus.VERIFICATION_FAILED
+
+
+def test_real_tool_effect_in_assigned_directory_is_execution_ready():
+    from app.adapters.connection import ConnectionStatus
+
+    status, _ = _agy("writes").verify_connection()
+    assert status is ConnectionStatus.CONNECTED

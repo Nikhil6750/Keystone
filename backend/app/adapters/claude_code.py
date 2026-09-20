@@ -27,6 +27,7 @@ from app.adapters.exceptions import (
     AgentAuthenticationError,
     AgentOutputError,
     AgentPermissionError,
+    AgentProcessError,
     AgentUsageLimitError,
 )
 from app.adapters.local_cli import LocalCLIAdapter
@@ -68,6 +69,21 @@ class ClaudeCodeAdapter(LocalCLIAdapter):
                 "duration_ms": parsed.get("duration_ms"),
             },
         )
+
+    def _classify_failed_process(self, error: AgentProcessError) -> None:
+        """Claude Code reports failures (quota, auth, bad model, ...) as
+        `{"is_error": true, "result": "<reason>"}` on stdout with exit code 1
+        and an *empty* stderr -- so the generic "exited with code 1:" message
+        hid the real reason. Recover it from stdout (classified, bounded)."""
+        try:
+            parsed = json.loads(error.stdout.strip())
+        except (json.JSONDecodeError, ValueError):
+            return
+        if not isinstance(parsed, dict) or not parsed.get("is_error"):
+            return
+        subtype = str(parsed.get("subtype", ""))
+        prefix = "" if subtype == "success" else f"{subtype} "
+        self._classify_and_raise(f"{prefix}{parsed.get('result') or ''}")
 
     @staticmethod
     def _classify_and_raise(text: str) -> None:

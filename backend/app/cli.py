@@ -355,6 +355,8 @@ class Renderer:
 
     def _name(self, task_key: str | None) -> str:
         title = self.titles.get(task_key or "")
+        if title and len(title) > MAX_TITLE_CHARS:
+            title = title[: MAX_TITLE_CHARS - 3].rstrip() + "..."
         return f"{task_key} \u00b7 {title}" if title else (task_key or "?")
 
     @staticmethod
@@ -552,6 +554,7 @@ def readiness_note(connected: bool, reason: str) -> str:
 
 _RULE = "-" * 40
 HEARTBEAT_PRINT_SECONDS = 15.0
+MAX_TITLE_CHARS = 70
 
 
 def render_team(

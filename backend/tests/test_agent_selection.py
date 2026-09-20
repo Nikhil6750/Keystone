@@ -408,3 +408,12 @@ def test_agents_table_shows_provider_and_model():
     cli._print_agent_table([item], buf, {"codex": ModelInfo("cfg-model", "runtime_config")})
     assert "Provider: OpenAI" in buf.getvalue() and "Model: cfg-model" in buf.getvalue()
     _ = SimpleNamespace  # keep import used
+
+
+def test_very_long_task_titles_are_truncated_for_display_only():
+    long_title = "Create fizzbuzz " + "x" * 200
+    r = cli.Renderer(out=io.StringIO(), titles={"T1": long_title})
+    shown = r._name("T1")
+    assert shown.startswith("T1 · Create fizzbuzz") and shown.endswith("...")
+    assert len(shown) <= len("T1 · ") + cli.MAX_TITLE_CHARS
+    assert r.titles["T1"] == long_title  # data untouched

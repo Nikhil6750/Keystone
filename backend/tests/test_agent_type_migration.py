@@ -31,6 +31,7 @@ def test_all_canonical_agent_types_are_exactly_the_expected_set() -> None:
         "codex",
         "gemini",
         "antigravity",
+        "openrouter",
         "demo",
     }
 

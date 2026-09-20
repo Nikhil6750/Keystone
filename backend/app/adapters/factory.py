@@ -132,6 +132,18 @@ def activate_agent(
         logger.info("agent_adapter_activated agent_type=demo execution_mode=demo")
         return True
 
+    if agent_type == AgentType.OPENROUTER.value:
+        from app.integrations.openrouter import build_openrouter_agent
+
+        agent, _problem = build_openrouter_agent(
+            max_prompt_characters=settings.agent_max_prompt_characters
+        )
+        if agent is None:
+            return False
+        registry.register(agent_type, agent, replace=True)
+        logger.info("agent_adapter_activated agent_type=openrouter execution_mode=api_tools")
+        return True
+
     if agent_type not in _ADAPTER_CLASSES:
         raise UnknownRuntimeError(agent_type)
 

@@ -29,6 +29,7 @@ class AgentType(StrEnum):
     CODEX = "codex"
     GEMINI = "gemini"
     ANTIGRAVITY = "antigravity"
+    OPENROUTER = "openrouter"
     DEMO = "demo"
 
 

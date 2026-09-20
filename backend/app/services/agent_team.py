@@ -25,6 +25,7 @@ it is "Default / not reported". An agent name is never used as a model name.
 from __future__ import annotations
 
 import json
+import os
 import tomllib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -34,7 +35,7 @@ from pathlib import Path
 MODEL_NOT_REPORTED = "Default / not reported"
 
 # Executable coding-agent runtimes KeyStone can orchestrate.
-EXECUTION_AGENTS = ("claude_code", "codex", "antigravity", "gemini")
+EXECUTION_AGENTS = ("claude_code", "codex", "antigravity", "gemini", "openrouter")
 
 _ALIASES = {
     "claude": "claude_code",
@@ -45,6 +46,7 @@ _ALIASES = {
     "antigravity": "antigravity",
     "agy": "antigravity",
     "gemini": "gemini",
+    "openrouter": "openrouter",
 }
 
 # Vendor of each runtime -- a fact about the product, not about the model.
@@ -53,6 +55,7 @@ _PROVIDERS = {
     "codex": "OpenAI",
     "antigravity": "Google",
     "gemini": "Google",
+    "openrouter": "OpenRouter",
 }
 
 _LABELS = {
@@ -60,6 +63,7 @@ _LABELS = {
     "codex": "Codex",
     "antigravity": "Antigravity",
     "gemini": "Gemini",
+    "openrouter": "OpenRouter",
 }
 
 
@@ -94,11 +98,6 @@ def normalize_agent_names(raw: str | Iterable[str] | None) -> list[str]:
         key = item.strip().lower()
         if not key:
             continue
-        if key == "openrouter":
-            raise AgentSelectionError(
-                "'openrouter' is a manager/planner provider, not an execution agent; "
-                "use --manager openrouter instead of listing it in --agents"
-            )
         canonical = _ALIASES.get(key)
         if canonical is None:
             valid = ", ".join(sorted({*_ALIASES, "none"} - {"none"}))
@@ -208,6 +207,13 @@ def discover_model(
     home: Path | None = None,
 ) -> ModelInfo:
     """Where the model is known from -- never guessed."""
+    if agent_type == "openrouter":
+        configured_model = os.environ.get("OPENROUTER_MODEL", "").strip()
+        return (
+            ModelInfo(configured_model, "invocation_argument")
+            if configured_model
+            else ModelInfo(None, "not_reported")
+        )
     explicit = _model_from_arguments(profile_arguments)
     if explicit:
         return ModelInfo(explicit, "invocation_argument")

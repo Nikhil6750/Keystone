@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.contracts.routing import RoutingRequest
+from app.contracts.routing import RoutingConstraints, RoutingRequest
 from app.engine.planning.compiler import CompiledTaskNode
 from app.engine.routing.availability import CandidateAgent
 from app.engine.routing.router import Router
@@ -49,6 +49,7 @@ class AgentOrganizationCompiler:
         self,
         tasks: list[CompiledTaskNode],
         candidates: list[CandidateAgent],
+        constraints: RoutingConstraints | None = None,
     ) -> TeamAssignment:
         """Assemble an agent team for the given tasks from available candidates."""
         if not tasks:
@@ -85,9 +86,13 @@ class AgentOrganizationCompiler:
         used_agents: set[str] = set()
 
         for task in tasks:
+            # The caller's ranking preference (`preferred_agent_types`) must
+            # reach the Router here too -- omitting it made every preference
+            # inert for the initial assignment (ties fell back to name order).
             req = RoutingRequest(
                 task_type=task.task_type,
                 required_capabilities=task.required_capabilities,
+                constraints=constraints or RoutingConstraints(),
             )
 
             # Prefer agents not yet assigned to an active task in this wave if task is parallel_safe

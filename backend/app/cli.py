@@ -562,8 +562,12 @@ def readiness_note(connected: bool, reason: str) -> str:
         return "Not headless-ready"
     if "authentication required" in lowered or "log in" in lowered or "sign in" in lowered:
         return "Sign-in required"
-    if "usage" in lowered and "limit" in lowered:
+    if "usage" in lowered and "limit" in lowered or "insufficient credits" in lowered:
         return "Usage limit reached"
+    if "does not support keystone execution tools" in lowered:
+        return "Model does not support execution tools"
+    if "rejected the api key" in lowered or "api key is not set" in lowered:
+        return "Sign-in required (API key rejected)"
     return "Not ready"
 
 
@@ -660,7 +664,26 @@ async def _run_async(
         say("Verifying agent connections (live headless check)...")
         for agent_type in EXECUTION_AGENTS:
             item = items.get(agent_type)
-            if item is None:
+            if agent_type == "openrouter":
+                from app.integrations.openrouter import key_configured
+
+                if agent_type in excluded or agent_type not in in_scope:
+                    readiness[agent_type] = (False, "Not selected")
+                elif not key_configured() or not os.environ.get("OPENROUTER_MODEL", "").strip():
+                    readiness[agent_type] = (
+                        False,
+                        "Not configured (set OPENROUTER_API_KEY and OPENROUTER_MODEL)",
+                    )
+                else:
+                    state = await asyncio.to_thread(
+                        verify_agent, agent_type, settings, registry, cache
+                    )
+                    connected = state.connection_status is ConnectionStatus.CONNECTED
+                    readiness[agent_type] = (
+                        connected,
+                        "Ready" if connected else readiness_note(False, state.reason),
+                    )
+            elif item is None:
                 readiness[agent_type] = (False, "Not installed")
             elif agent_type in excluded or agent_type not in in_scope or not is_usable(item):
                 readiness[agent_type] = (False, describe_availability(item))
@@ -701,6 +724,12 @@ async def _run_async(
                 preferred_agent_types=prefer, excluded_agent_types=sorted(excluded)
             ),
         )
+        from app.adapters.openai_agent import set_activity_listener
+
+        def on_tool(task_key: str, tool: str, summary: str) -> None:
+            print(f"            [{task_key}] Tool: {summary}", file=out, flush=True)
+
+        set_activity_listener(on_tool)
         renderer = Renderer(
             out=out,
             plan_loader=load_plan_lines,
@@ -710,12 +739,15 @@ async def _run_async(
             planner_name=planner_name if manager else None,
             isolation_requested=settings.worktree_isolation_enabled,
         )
-        return await execute_and_render(
-            app.state.orchestration_execution_store,
-            app.state.orchestration_execution_coordinator,
-            request,
-            renderer,
-        )
+        try:
+            return await execute_and_render(
+                app.state.orchestration_execution_store,
+                app.state.orchestration_execution_coordinator,
+                request,
+                renderer,
+            )
+        finally:
+            set_activity_listener(None)
 
 
 async def execute_and_render(
@@ -857,10 +889,15 @@ def cmd_run(args: argparse.Namespace, out: TextIO | None = None) -> int:
 
 
 def cmd_providers(args: argparse.Namespace, out: TextIO | None = None) -> int:
-    """API providers. OpenRouter is a manager/planner (it plans; it does not
-    execute tasks) -- shown exactly that way."""
+    """API providers. OpenRouter can plan (manager) and, when its model
+    supports tool calling, execute tasks through KeyStone's confined tools;
+    execution readiness is *proven* by a real tool-call probe, never assumed."""
     out = out or sys.stdout
-    from app.integrations.openrouter import EXECUTION_ROLE, check_connection
+    from app.integrations.openrouter import (
+        EXECUTION_ROLE,
+        build_openrouter_agent,
+        check_connection,
+    )
 
     status = asyncio.run(check_connection(test=not args.no_test))
     print("OpenRouter", file=out)
@@ -872,7 +909,16 @@ def cmd_providers(args: argparse.Namespace, out: TextIO | None = None) -> int:
     if status.reported_model:
         print(f"  Model reported by provider: {status.reported_model}", file=out)
     print(f"  Role: {EXECUTION_ROLE}", file=out)
-    print(f"  Execution agent: {'Yes' if status.executes_tasks else 'No'}", file=out)
+    if status.connected:
+        from app.adapters.connection import ConnectionStatus
+
+        agent, _ = build_openrouter_agent()
+        if agent is not None:
+            result, reason = agent.verify_connection()
+            ready = result is ConnectionStatus.CONNECTED
+            print(f"  Execution agent: {'Ready' if ready else 'Not ready'} ({reason})", file=out)
+            return EXIT_OK
+    print("  Execution agent: not tested", file=out)
     return EXIT_OK
 
 

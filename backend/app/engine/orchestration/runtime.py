@@ -118,6 +118,26 @@ STATIC_AGENT_DESCRIPTORS: dict[str, AgentDescriptor] = {
             AgentCapability.DOCUMENTATION,
         ],
     ),
+    AgentType.OPENROUTER.value: AgentDescriptor(
+        agent_type=AgentType.OPENROUTER.value,
+        display_name="OpenRouter Agent",
+        # KeyStone's own bounded tool loop drives an API model (see
+        # `app.adapters.openai_agent`); it edits files and runs tests inside
+        # the task worktree exactly like a CLI agent does.
+        runtime_kind=RuntimeKind.HYBRID,
+        capabilities=[
+            AgentCapability.CODE_GENERATION,
+            AgentCapability.CODE_REVIEW,
+            AgentCapability.DEBUGGING,
+            AgentCapability.REFACTORING,
+            AgentCapability.TEST_GENERATION,
+            AgentCapability.FILE_EDITING,
+            AgentCapability.GENERAL_REASONING,
+            AgentCapability.TEST_EXECUTION,
+            AgentCapability.PLANNING,
+            AgentCapability.DOCUMENTATION,
+        ],
+    ),
     AgentType.DEMO.value: AgentDescriptor(
         agent_type=AgentType.DEMO.value,
         display_name="Demo Agent",

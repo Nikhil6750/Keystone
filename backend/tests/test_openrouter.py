@@ -149,17 +149,58 @@ async def test_malformed_success_response_is_not_reported_as_connected(monkeypat
 # --- role honesty ----------------------------------------------------------------------------
 
 
-def test_openrouter_is_a_manager_planner_and_not_an_execution_agent():
-    assert openrouter.EXECUTION_ROLE == "Manager/Planner" and openrouter.EXECUTES_TASKS is False
+def test_openrouter_has_both_roles_and_is_a_valid_execution_agent_name():
+    assert "Manager/Planner" in openrouter.EXECUTION_ROLE and openrouter.EXECUTES_TASKS is True
+    assert normalize_agent_names("openrouter") == ["openrouter"]
     with pytest.raises(AgentSelectionError):
-        normalize_agent_names("openrouter")
+        normalize_agent_names("openrouter2")
 
 
-def test_providers_command_states_the_real_role_and_never_prints_the_key(
+def _agent_transport(handler):
+    from app.adapters.openai_agent import HttpxChatTransport
+
+    return HttpxChatTransport(httpx_transport=httpx.MockTransport(handler))
+
+
+def _tool_call_ping(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    token = body["messages"][0]["content"].split("token=")[1].split(".")[0]
+    return httpx.Response(
+        200,
+        json={
+            "model": MODEL,
+            "choices": [
+                {
+                    "message": {
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "keystone_ping",
+                                    "arguments": json.dumps({"token": token}),
+                                },
+                            }
+                        ],
+                    }
+                }
+            ],
+        },
+    )
+
+
+def test_providers_command_states_both_roles_proves_tools_and_never_prints_the_key(
     monkeypatch, capsys, caplog
 ):
     _configure(monkeypatch)
     monkeypatch.setattr(openrouter, "HttpxNemotronTransport", lambda: _transport(_ok), raising=True)
+    real_build = openrouter.build_openrouter_agent
+    monkeypatch.setattr(
+        openrouter,
+        "build_openrouter_agent",
+        lambda: real_build(transport=_agent_transport(_tool_call_ping)),
+    )
     with caplog.at_level(logging.DEBUG):
         code = cli.cmd_providers(cli.build_parser().parse_args(["providers"]))
     out = capsys.readouterr().out
@@ -169,11 +210,33 @@ def test_providers_command_states_the_real_role_and_never_prints_the_key(
         "Configured: yes",
         "Connected: yes",
         f"Model: {MODEL}",
-        "Role: Manager/Planner",
-        "Execution agent: No",
+        "Role: Manager/Planner + Execution agent",
+        "Execution agent: Ready",
     ):
         assert expected in out
     assert SECRET not in out and SECRET not in caplog.text
+
+
+def test_providers_command_reports_a_model_without_tool_support_truthfully(monkeypatch, capsys):
+    _configure(monkeypatch)
+    monkeypatch.setattr(openrouter, "HttpxNemotronTransport", lambda: _transport(_ok), raising=True)
+    real_build = openrouter.build_openrouter_agent
+
+    def no_tools(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"model": MODEL, "choices": [{"message": {"content": "sure, no tools"}}]}
+        )
+
+    monkeypatch.setattr(
+        openrouter,
+        "build_openrouter_agent",
+        lambda: real_build(transport=_agent_transport(no_tools)),
+    )
+    cli.cmd_providers(cli.build_parser().parse_args(["providers"]))
+    out = capsys.readouterr().out
+    assert "Connected: yes" in out
+    assert "Execution agent: Not ready" in out
+    assert "does not support KeyStone execution tools" in out
 
 
 def test_providers_command_unconfigured(capsys):
@@ -181,7 +244,7 @@ def test_providers_command_unconfigured(capsys):
     out = capsys.readouterr().out
     assert code == cli.EXIT_OK
     assert "Configured: no" in out and "Connected: not tested" in out
-    assert "Model: not configured" in out and "Execution agent: No" in out
+    assert "Model: not configured" in out and "Execution agent: not tested" in out
 
 
 # --- manager wiring ------------------------------------------------------------------------------

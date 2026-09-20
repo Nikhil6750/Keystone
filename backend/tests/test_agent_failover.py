@@ -195,7 +195,15 @@ async def test_task_side_failures_are_not_rerouted(db_session):
 
     result = await service.orchestrate(_request(["picky", "good"], preferred_agent_types=["picky"]))
 
-    assert sink.of(OrchestrationEventType.TASK_REROUTED) == []
+    # The task that failed for a task-side reason is never handed to another
+    # agent. (Dependent tasks may still be moved off `picky` once its retries
+    # opened its circuit breaker -- that is circuit-breaker behaviour, not a
+    # reroute of the failed task.)
+    failed_tasks = {
+        e.task_key for e in sink.of(OrchestrationEventType.STEP_FAILED) if e.status == "failed"
+    }
+    rerouted_tasks = {e.task_key for e in sink.of(OrchestrationEventType.TASK_REROUTED)}
+    assert failed_tasks and not (failed_tasks & rerouted_tasks)
     assert result.outcome != OrchestrationOutcome.VERIFIED_SUCCESS
 
 

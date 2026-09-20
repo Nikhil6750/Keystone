@@ -86,7 +86,7 @@ from app.adapters.types import AgentType
 from app.contracts.knowledge import KnowledgeSearchResult as ContractKnowledgeSearchResult
 from app.contracts.planning import PlanningRequest, TaskSpec, WorkflowPlan
 from app.contracts.quality import QualityExecutionContext, QualityRun
-from app.contracts.routing import RoutingRequest
+from app.contracts.routing import RoutingConstraints, RoutingRequest
 from app.contracts.verification import VerificationResult, VerificationStatus
 from app.engine.adaptive_retrieval.feedback import RetrievalFeedback, RetrievalFeedbackRepository
 from app.engine.adaptive_retrieval.models import RetrievalObservation
@@ -854,7 +854,15 @@ class EndToEndOrchestrationService:
             router=self._router,
             skill_agent_intelligence=self._skill_agent_intelligence,
         )
-        team = org_compiler.assemble_team(compiled_nodes, candidates)
+        team = org_compiler.assemble_team(
+            compiled_nodes,
+            candidates,
+            RoutingConstraints(
+                preferred_agent_types=list(
+                    getattr(request.routing_constraints, "preferred_agent_types", []) or []
+                )
+            ),
+        )
 
         if not team.assignments:
             return None

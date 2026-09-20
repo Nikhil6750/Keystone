@@ -40,9 +40,8 @@ def test_invalid_agent_name_is_rejected_with_a_clear_message():
         normalize_agent_names("claude,gpt")
 
 
-def test_openrouter_is_not_accepted_as_an_execution_agent():
-    with pytest.raises(AgentSelectionError, match="manager/planner"):
-        normalize_agent_names("claude,openrouter")
+def test_openrouter_is_an_execution_agent_alias():
+    assert normalize_agent_names("claude, openrouter") == ["claude_code", "openrouter"]
 
 
 # --- mode semantics -------------------------------------------------------------

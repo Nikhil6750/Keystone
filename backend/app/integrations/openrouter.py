@@ -1,11 +1,14 @@
-"""OpenRouter support -- **manager/planner role only**.
+"""OpenRouter support: manager/planner AND a real execution agent.
 
-KeyStone has no sandboxed tool-using runtime for raw API models (its
-executable agents are local CLI runtimes that edit files inside a task
-worktree), so an API model cannot honestly be an execution agent today.
-OpenRouter is therefore wired into the role the architecture genuinely
-supports: the `ManagerModel` planner. It never edits code, runs commands, or
-executes tasks.
+Two independent roles share one configuration (`OPENROUTER_API_KEY`,
+`OPENROUTER_MODEL`):
+
+- planner: `build_openrouter_manager()` -- a `ManagerModel` (opt-in with
+  `--manager openrouter`);
+- execution agent: `build_openrouter_agent()` -- KeyStone's own bounded,
+  worktree-confined tool loop (`app.adapters.openai_agent`) drives the model,
+  so it edits files and runs tests like a CLI agent. Whether a *given model*
+  supports tool calling is proven by the connection check, never assumed.
 
 Built on the existing OpenAI-compatible Chat-Completions adapter
 (`app.integrations.nemotron`, which is generic over base URL / model / key
@@ -23,6 +26,7 @@ import json
 import os
 from dataclasses import dataclass
 
+from app.adapters.openai_agent import OpenAICompatibleAgentAdapter, OpenAICompatibleConfig
 from app.integrations.nemotron.adapter import NemotronManagerModel
 from app.integrations.nemotron.config import NemotronConfig
 from app.integrations.nemotron.errors import NemotronResponseError, NemotronTransportError
@@ -37,8 +41,8 @@ MODEL_ENV_VAR = "OPENROUTER_MODEL"
 BASE_URL_ENV_VAR = "OPENROUTER_BASE_URL"
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 
-EXECUTION_ROLE = "Manager/Planner"
-EXECUTES_TASKS = False
+EXECUTION_ROLE = "Manager/Planner + Execution agent"
+EXECUTES_TASKS = True
 
 _TEST_MAX_TOKENS = 8
 _TEST_TIMEOUT_SECONDS = 30.0
@@ -76,6 +80,28 @@ def build_openrouter_manager(
     if model is None:
         return None, f"OpenRouter has no model: set {MODEL_ENV_VAR} (KeyStone never guesses one)"
     return NemotronManagerModel(config=build_config(model), transport=transport), None
+
+
+def build_openrouter_agent(
+    transport: object | None = None, *, max_prompt_characters: int = 20_000
+) -> tuple[OpenAICompatibleAgentAdapter | None, str | None]:
+    """A real, tool-using execution agent on the same endpoint/model/key as the
+    planner: `(agent, None)` when configured, else `(None, actionable problem)`."""
+    if not key_configured():
+        return None, f"OpenRouter is not configured: set {KEY_ENV_VAR}"
+    model = configured_model()
+    if model is None:
+        return None, f"OpenRouter has no model: set {MODEL_ENV_VAR} (KeyStone never guesses one)"
+    config = OpenAICompatibleConfig(
+        agent_type="openrouter",
+        provider_label="OpenRouter",
+        base_url=os.environ.get(BASE_URL_ENV_VAR, "").strip() or DEFAULT_BASE_URL,
+        model=model,
+        api_key_env_var=KEY_ENV_VAR,
+        max_prompt_characters=max_prompt_characters,
+        user_agent="Keystone-OpenRouter-Agent",
+    )
+    return OpenAICompatibleAgentAdapter(config, transport=transport), None  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)

@@ -26,6 +26,7 @@ _DISPLAY_NAMES: dict[str, str] = {
     AgentType.CODEX.value: "OpenAI Codex",
     AgentType.GEMINI.value: "Gemini CLI",
     AgentType.ANTIGRAVITY.value: "Google Antigravity",
+    AgentType.OPENROUTER.value: "OpenRouter Agent",
     AgentType.DEMO.value: "Demo Agent",
 }
 

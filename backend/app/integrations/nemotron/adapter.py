@@ -104,20 +104,22 @@ def _build_headers(config: NemotronConfig) -> dict[str, str]:
     return headers
 
 
-def _map_status_error(status_code: int) -> ManagerUnavailableError | ManagerTimeoutError:
+def _map_status_error(
+    status_code: int, label: str = "nemotron"
+) -> ManagerUnavailableError | ManagerTimeoutError:
     if status_code == 408:
-        return ManagerTimeoutError(f"nemotron request timed out (HTTP {status_code})")
+        return ManagerTimeoutError(f"{label} request timed out (HTTP {status_code})")
     if status_code in _AUTH_STATUS_CODES:
-        return ManagerUnavailableError(f"nemotron authentication failed (HTTP {status_code})")
+        return ManagerUnavailableError(f"{label} authentication failed (HTTP {status_code})")
     if status_code == 429:
-        return ManagerUnavailableError(f"nemotron rate limited (HTTP {status_code})")
+        return ManagerUnavailableError(f"{label} rate limited (HTTP {status_code})")
     if status_code == 400:
-        return ManagerUnavailableError(f"nemotron rejected the request (HTTP {status_code})")
+        return ManagerUnavailableError(f"{label} rejected the request (HTTP {status_code})")
     if status_code == 404:
-        return ManagerUnavailableError(f"nemotron model or endpoint not found (HTTP {status_code})")
+        return ManagerUnavailableError(f"{label} model or endpoint not found (HTTP {status_code})")
     if status_code in _SERVER_ERROR_STATUS_CODES:
-        return ManagerUnavailableError(f"nemotron server error (HTTP {status_code})")
-    return ManagerUnavailableError(f"nemotron returned an unexpected status (HTTP {status_code})")
+        return ManagerUnavailableError(f"{label} server error (HTTP {status_code})")
+    return ManagerUnavailableError(f"{label} returned an unexpected status (HTTP {status_code})")
 
 
 class NemotronManagerModel:
@@ -137,7 +139,7 @@ class NemotronManagerModel:
     def identifier(self) -> str:
         """A short, safe identifier: the configured model name only --
         never a credential, session detail, or prompt."""
-        return f"nemotron:{self._config.model}"
+        return f"{self._config.provider_label}:{self._config.model}"
 
     def _resolve_transport(self) -> NemotronTransport:
         if self._transport is not None:
@@ -159,7 +161,7 @@ class NemotronManagerModel:
             raise
         except Exception as exc:  # last-resort safety net -- see docstring above
             raise ManagerUnavailableError(
-                f"unexpected nemotron adapter failure ({type(exc).__name__})"
+                f"unexpected {self._config.provider_label} adapter failure ({type(exc).__name__})"
             ) from exc
 
     async def _propose(self, request: ManagerRequest) -> ManagerResponse:
@@ -186,7 +188,7 @@ class NemotronManagerModel:
             raise ManagerInvalidResponseError(str(exc)) from exc
 
         if not 200 <= response.status_code < 300:
-            raise _map_status_error(response.status_code)
+            raise _map_status_error(response.status_code, self._config.provider_label)
 
         try:
             payload = json.loads(response.body.decode("utf-8"))

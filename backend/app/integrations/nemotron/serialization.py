@@ -156,8 +156,9 @@ def build_request_body(config: NemotronConfig, messages: list[dict[str, str]]) -
         "max_tokens": config.max_output_tokens,
         "temperature": 0.0,
         "stream": config.stream,
-        "reasoning_effort": config.reasoning_effort,
     }
+    if config.send_reasoning_effort:
+        body["reasoning_effort"] = config.reasoning_effort
     if config.request_json_mode:
         # Capability-gated, opt-in only -- see NemotronConfig.request_json_mode
         # and the certified spike doc section 5.1. The mandatory validation

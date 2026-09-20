@@ -1,0 +1,175 @@
+"""OpenRouter support -- **manager/planner role only**.
+
+KeyStone has no sandboxed tool-using runtime for raw API models (its
+executable agents are local CLI runtimes that edit files inside a task
+worktree), so an API model cannot honestly be an execution agent today.
+OpenRouter is therefore wired into the role the architecture genuinely
+supports: the `ManagerModel` planner. It never edits code, runs commands, or
+executes tasks.
+
+Built on the existing OpenAI-compatible Chat-Completions adapter
+(`app.integrations.nemotron`, which is generic over base URL / model / key
+variable), so other OpenAI-compatible endpoints can reuse the same seam later
+without a new framework.
+
+Secrets: only the *name* of the key variable is ever stored in config; the key
+is read from the environment at request time, sent only in the Authorization
+header, and never logged, printed or placed in an event.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+
+from app.integrations.nemotron.adapter import NemotronManagerModel
+from app.integrations.nemotron.config import NemotronConfig
+from app.integrations.nemotron.errors import NemotronResponseError, NemotronTransportError
+from app.integrations.nemotron.transport import (
+    HttpxNemotronTransport,
+    NemotronTransport,
+    TransportRequest,
+)
+
+KEY_ENV_VAR = "OPENROUTER_API_KEY"
+MODEL_ENV_VAR = "OPENROUTER_MODEL"
+BASE_URL_ENV_VAR = "OPENROUTER_BASE_URL"
+DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+
+EXECUTION_ROLE = "Manager/Planner"
+EXECUTES_TASKS = False
+
+_TEST_MAX_TOKENS = 8
+_TEST_TIMEOUT_SECONDS = 30.0
+
+
+def configured_model() -> str | None:
+    value = os.environ.get(MODEL_ENV_VAR, "").strip()
+    return value or None
+
+
+def key_configured() -> bool:
+    return bool(os.environ.get(KEY_ENV_VAR, "").strip())
+
+
+def build_config(model: str) -> NemotronConfig:
+    return NemotronConfig(
+        base_url=os.environ.get(BASE_URL_ENV_VAR, "").strip() or DEFAULT_BASE_URL,
+        model=model,
+        api_key_env_var=KEY_ENV_VAR,
+        user_agent_product="Keystone-OpenRouter-Adapter",
+        provider_label="openrouter",
+        send_reasoning_effort=False,
+        max_output_tokens=2048,
+        timeout_seconds=60.0,
+    )
+
+
+def build_openrouter_manager(
+    transport: NemotronTransport | None = None,
+) -> tuple[NemotronManagerModel | None, str | None]:
+    """`(manager, None)` when configured, else `(None, actionable problem)`."""
+    if not key_configured():
+        return None, f"OpenRouter is not configured: set {KEY_ENV_VAR}"
+    model = configured_model()
+    if model is None:
+        return None, f"OpenRouter has no model: set {MODEL_ENV_VAR} (KeyStone never guesses one)"
+    return NemotronManagerModel(config=build_config(model), transport=transport), None
+
+
+@dataclass(frozen=True)
+class OpenRouterStatus:
+    configured: bool
+    model: str | None
+    connected: bool | None  # None = not tested
+    detail: str
+    reported_model: str | None = None
+    role: str = EXECUTION_ROLE
+    executes_tasks: bool = EXECUTES_TASKS
+
+
+_STATUS_TEXT = {
+    401: "authentication failed (check the API key)",
+    403: "authentication failed (key not permitted)",
+    402: "insufficient credits",
+    404: "model or endpoint not found (check the model id)",
+    408: "request timed out",
+    429: "rate limited",
+}
+
+
+async def check_connection(
+    transport: NemotronTransport | None = None, *, test: bool = True
+) -> OpenRouterStatus:
+    """Configuration status plus (optionally) ONE minimal real request
+    (`max_tokens=8`). Every failure is reduced to a safe fixed message --
+    never the key, headers, or provider body."""
+    model = configured_model()
+    has_key = key_configured()
+    if not has_key or model is None:
+        missing = [n for n, ok in ((KEY_ENV_VAR, has_key), (MODEL_ENV_VAR, model)) if not ok]
+        return OpenRouterStatus(False, model, None, f"not configured: set {', '.join(missing)}")
+    if not test:
+        return OpenRouterStatus(True, model, None, "configured (connection not tested)")
+
+    config = build_config(model)
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    api_key = config.resolve_api_key()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = TransportRequest(
+        url=config.chat_completions_url,
+        headers=headers,
+        json_body={
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply with the single word OK."}],
+            "max_tokens": _TEST_MAX_TOKENS,
+            "temperature": 0,
+        },
+        timeout_seconds=_TEST_TIMEOUT_SECONDS,
+        max_response_body_bytes=config.max_response_body_bytes,
+    )
+    try:
+        client = transport or HttpxNemotronTransport()
+        response = await client.post(request)
+    except NemotronTransportError as exc:
+        return OpenRouterStatus(
+            True, model, False, "request timed out" if exc.is_timeout else "endpoint unreachable"
+        )
+    except NemotronResponseError:
+        return OpenRouterStatus(True, model, False, "response too large")
+    except Exception as exc:  # noqa: BLE001 - never leak details
+        return OpenRouterStatus(True, model, False, f"unexpected error ({type(exc).__name__})")
+
+    if not 200 <= response.status_code < 300:
+        text = _STATUS_TEXT.get(response.status_code, f"unexpected status {response.status_code}")
+        return OpenRouterStatus(True, model, False, text)
+    try:
+        payload = json.loads(response.body.decode("utf-8"))
+        choices = payload.get("choices") if isinstance(payload, dict) else None
+        content = choices[0]["message"]["content"] if choices else None
+        reported = payload.get("model") if isinstance(payload, dict) else None
+    except (UnicodeDecodeError, ValueError, KeyError, IndexError, TypeError):
+        return OpenRouterStatus(True, model, False, "response was not a chat completion")
+    if not isinstance(content, str) or not content.strip():
+        return OpenRouterStatus(True, model, False, "response had no completion text")
+    return OpenRouterStatus(
+        True,
+        model,
+        True,
+        "connected",
+        reported_model=reported if isinstance(reported, str) and reported else None,
+    )
+
+
+__all__ = [
+    "EXECUTES_TASKS",
+    "EXECUTION_ROLE",
+    "OpenRouterStatus",
+    "build_config",
+    "build_openrouter_manager",
+    "check_connection",
+    "configured_model",
+    "key_configured",
+]

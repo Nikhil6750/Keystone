@@ -82,6 +82,12 @@ class NemotronConfig:
     # provider-specific literal inside `serialization.py`/`adapter.py`.
     reasoning_effort: ReasoningEffort = DEFAULT_REASONING_EFFORT
     stream: bool = DEFAULT_STREAM
+    # Generalisation for other OpenAI-compatible endpoints (e.g. OpenRouter):
+    # the label used in `identifier()`/error text, and whether the
+    # NVIDIA-style `reasoning_effort` body field is sent at all. Defaults
+    # preserve the certified Nemotron behaviour exactly.
+    provider_label: str = "nemotron"
+    send_reasoning_effort: bool = True
 
     def __post_init__(self) -> None:
         if not self.base_url.strip():

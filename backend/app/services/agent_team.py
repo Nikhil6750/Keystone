@@ -166,7 +166,13 @@ class ModelInfo:
 
     @property
     def display(self) -> str:
-        return self.model if self.model else MODEL_NOT_REPORTED
+        if not self.model:
+            return MODEL_NOT_REPORTED
+        note = {
+            "invocation_argument": "configured in KeyStone",
+            "runtime_config": "from runtime config",
+        }.get(self.source)
+        return f"{self.model} ({note})" if note else self.model
 
 
 def _model_from_arguments(arguments: Sequence[str]) -> str | None:

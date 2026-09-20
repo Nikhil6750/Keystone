@@ -615,6 +615,15 @@ async def _run_async(
 
     async with lifespan(app):
         planner_name = "Deterministic planner"
+        if manager == "openrouter":
+            from app.integrations.openrouter import build_openrouter_manager
+
+            manager_model, problem = build_openrouter_manager()
+            if manager_model is None:
+                say(f"error: {problem}")
+                return EXIT_USAGE
+            app.state.orchestration_manager_model = manager_model
+            planner_name = f"OpenRouter ({manager_model.identifier()})"
 
         registry = app.state.executor_registry
         activate_installed_agents(registry, settings)
@@ -828,6 +837,26 @@ def cmd_run(args: argparse.Namespace, out: TextIO | None = None) -> int:
         return EXIT_INTERRUPTED
 
 
+def cmd_providers(args: argparse.Namespace, out: TextIO | None = None) -> int:
+    """API providers. OpenRouter is a manager/planner (it plans; it does not
+    execute tasks) -- shown exactly that way."""
+    out = out or sys.stdout
+    from app.integrations.openrouter import EXECUTION_ROLE, check_connection
+
+    status = asyncio.run(check_connection(test=not args.no_test))
+    print("OpenRouter", file=out)
+    print(f"  Configured: {'yes' if status.configured else 'no'}", file=out)
+    connected = {True: "yes", False: "no", None: "not tested"}[status.connected]
+    print(f"  Connected: {connected}", file=out)
+    print(f"  Detail: {status.detail}", file=out)
+    print(f"  Model: {status.model or 'not configured (set OPENROUTER_MODEL)'}", file=out)
+    if status.reported_model:
+        print(f"  Model reported by provider: {status.reported_model}", file=out)
+    print(f"  Role: {EXECUTION_ROLE}", file=out)
+    print(f"  Execution agent: {'Yes' if status.executes_tasks else 'No'}", file=out)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="keystone", description="KeyStone multi-agent orchestrator"
@@ -847,6 +876,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--agents",
         help="your team, e.g. claude_code,antigravity (aliases: claude, agy, codex)",
     )
+    run.add_argument("--manager", choices=["openrouter"], help="use OpenRouter as the planner")
     run.add_argument(
         "--prefer",
         help="comma-separated ranking preference inside the pool "
@@ -862,6 +892,9 @@ def build_parser() -> argparse.ArgumentParser:
     agents.add_argument("--verify", action="store_true", help="live headless check of each agent")
     agents.set_defaults(func=cmd_agents)
 
+    providers = sub.add_parser("providers", help="show configured API providers (OpenRouter)")
+    providers.add_argument("--no-test", action="store_true", help="do not make a test request")
+    providers.set_defaults(func=cmd_providers)
     return parser
 
 

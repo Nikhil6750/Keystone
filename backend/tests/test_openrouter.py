@@ -272,7 +272,7 @@ async def test_manager_errors_use_the_openrouter_label_and_never_leak_the_key(mo
 def test_run_passes_the_manager_choice_through(monkeypatch, tmp_path):
     seen = {}
 
-    async def fake_run(goal, root, selection, preferred, out, *, manager=None):
+    async def fake_run(goal, root, selection, preferred, out, *, manager=None, verbose=False):
         seen["manager"] = manager
         return cli.EXIT_OK
 

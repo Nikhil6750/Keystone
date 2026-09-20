@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import io
 import logging
 import os
 import subprocess
@@ -79,6 +80,49 @@ _AGENT_ORDER = EXECUTION_AGENTS
 
 def label(agent_type: str | None) -> str:
     return agent_label(agent_type)
+
+
+_SHORT_LABELS = {
+    "claude_code": "Claude",
+    "codex": "Codex",
+    "antigravity": "Antigravity",
+    "gemini": "Gemini",
+    "openrouter": "OpenRouter",
+}
+
+
+def short_label(agent_type: str | None) -> str:
+    """Compact display name for the default (non-verbose) view."""
+    return _SHORT_LABELS.get(agent_type or "", label(agent_type))
+
+
+def describe_tool(tool: str, argument: str) -> str:
+    """User-facing phrase for one *executed* tool call (never raw tool JSON)."""
+    arg = argument.strip()
+    if tool == "write_file":
+        return f"Editing {arg}" if arg else "Editing files"
+    if tool == "read_file":
+        return f"Reading {arg}" if arg else "Reading files"
+    if tool == "list_files":
+        return "Reading files"
+    if tool == "search_files":
+        return "Searching files"
+    if tool == "run_tests":
+        return "Running tests"
+    if tool == "git_diff":
+        return "Checking git diff"
+    if tool == "run_command":
+        words = arg.split()
+        if words[:2] in (["python", "-m"], ["python3", "-m"], ["py", "-m"]) and len(words) > 2:
+            return f"Running {words[2]}"
+        return f"Running {words[0]}" if words else "Running a command"
+    return f"Using {tool}"
+
+
+_NOISY_WARNINGS = ("no manager model configured",)
+_HIDDEN_PATH_PARTS = ("__pycache__", ".keystone", ".git/", ".git\\")
+_MAX_FILES_SHOWN = 6
+_MIN_HEARTBEAT_SECONDS = 30.0
 
 
 def normalize_agent_list(raw: str | Iterable[str] | None) -> list[str]:
@@ -227,7 +271,13 @@ class Renderer:
     model_defaults: dict[str, ModelInfo] = field(default_factory=dict)
     workflow_id: str | None = None
     planner_name: str | None = None
+    verbose: bool = False
+    multi_agent: bool = False
     clock: Callable[[], float] = time.monotonic
+    _files_shown: dict[str, int] = field(default_factory=dict)
+    _last_activity: str = ""
+    _last_heartbeat_print: float = 0.0
+    _integrating_shown: bool = False
     _started_at: dict[str, float] = field(default_factory=dict)
     _last_beat: dict[str, float] = field(default_factory=dict)
     _waiting: dict[str, str] = field(default_factory=dict)
@@ -242,6 +292,141 @@ class Renderer:
         if event.sequence in self._seen:
             return
         self._seen.add(event.sequence)
+        if self.verbose:
+            self._handle_verbose(event)
+            return
+        # The detailed handler also owns the bookkeeping the verdict gates rely
+        # on (step status, worktree/merge flags, titles, timers): run it against
+        # a throw-away stream so state stays identical, then print the short view.
+        real_out = self.out
+        self.out = io.StringIO()
+        try:
+            self._handle_verbose(event)
+        finally:
+            self.out = real_out
+        self._handle_minimal(event)
+
+    # ------------------------------------------------------------ minimal view
+
+    def _plain_title(self, task: str | None) -> str:
+        title = self._name(task)
+        title = title.split(" \u00b7 ", 1)[1] if " \u00b7 " in title else title
+        return title if len(title) <= 46 else title[:43].rstrip() + "..."
+
+    def _row(self, symbol: str, task: str | None, agent_type: str | None, status: str) -> str:
+        title = self._plain_title(task)
+        if self.multi_agent:
+            return f"{symbol} {title:<46} {short_label(agent_type):<12} {status}".rstrip()
+        return f"{symbol} {title}" + (f"  {status}" if status else "")
+
+    def _handle_minimal(self, event: OrchestrationEvent) -> None:
+        kind = event.event_type.value
+        task = event.task_key
+        if kind == "execution.started":
+            self.say("Planning...")
+        elif kind == "manager.fallback" and self.planner_name:
+            self.say(f"! {self.planner_name} did not plan: {event.message or 'no reason reported'}")
+            self.say("  Using the built-in planner instead.")
+        elif kind == "planning.completed":
+            if self.planner_name and self._manager_attempted and not self._manager_fell_back:
+                self.say(f"\u2713 Planned by {self.planner_name}")
+            count = event.message.split("=")[-1] if event.message else "?"
+            self.say(f"\u2713 {count} tasks")
+            self.say()
+        elif kind == "routing.failed":
+            self.say("\u2717 No eligible agent for one or more tasks")
+        elif kind == "workflow.created" and self.multi_agent:
+            for key in self.titles:
+                self.say(self._row("\u25cb", key, self.assignments.get(key), "Waiting"))
+            self.say()
+        elif kind == "step.started":
+            self._last_heartbeat_print = self.clock()
+            attempt = event.attempt_number or 1
+            status = "Working" if attempt == 1 else f"Working (attempt {attempt})"
+            self.say(self._row("\u25cf", task, event.agent_id, status if self.multi_agent else ""))
+            self._last_activity = ""
+        elif kind == "step.completed":
+            elapsed = self._elapsed(task)
+            self.say(self._row("\u2713", task, event.agent_id, f"Done  {elapsed}".strip()))
+        elif kind == "step.failed":
+            reason = event.message or "failed"
+            if event.status == "skipped":
+                self.say(f"\u25cb {self._plain_title(task)} - not run ({reason})")
+            else:
+                agent = short_label(event.agent_id)
+                self.say(f"\u2717 {self._plain_title(task)} [{agent}] - {reason}")
+        elif kind == "task.rerouted":
+            self.say(
+                f"\u21bb {self._plain_title(task)}: "
+                f"{short_label(event.previous_agent_id)} -> {short_label(event.new_agent_id)}"
+                " (previous runtime failed)"
+            )
+        elif kind == "agent.health_changed" and event.status in ("QUOTA_LIMITED", "AUTH_REQUIRED"):
+            hint = (
+                "usage/credit limit reached"
+                if event.status == "QUOTA_LIMITED"
+                else "sign-in needed"
+            )
+            self.say(f"! {short_label(event.agent_id)}: {hint}")
+        elif kind == "file.activity":
+            self._minimal_file_activity(event)
+        elif kind == "execution.heartbeat":
+            now = self.clock()
+            if now - self._last_heartbeat_print >= _MIN_HEARTBEAT_SECONDS:
+                self._last_heartbeat_print = now
+                self.say(f"  Working... {int(event.elapsed_seconds or 0)}s")
+        elif kind == "verification.started":
+            self.say("Verifying...")
+        elif kind == "verification.completed":
+            status = event.verification_status or "n/a"
+            if status == "passed":
+                self.say("\u2713 Verified")
+            else:
+                self.say(f"\u2717 Verification: {status}")
+                if event.message:
+                    self.say(f"  {event.message}")
+        elif kind == "recovery.started" and (event.previous_agent_id or event.new_agent_id):
+            self.say(
+                f"\u21bb Retrying {self._plain_title(task)} on {short_label(event.new_agent_id)}"
+            )
+        elif kind == "recovery.exhausted":
+            self.say("\u2717 Recovery exhausted")
+        elif kind == "integration.started" and not self._integrating_shown:
+            self._integrating_shown = True
+            self.say("Integrating...")
+        elif kind == "integration.completed" and task is None and event.status == "merged":
+            self.say("\u2713 Integrated")
+        elif kind == "integration.conflict":
+            files = ", ".join(event.safe_issue_codes) or "unknown files"
+            where = "with your workspace (left untouched)" if task is None else f"for {task}"
+            self.say(f"\u2717 Integration conflict {where}: {files}")
+        elif kind == "workspace.created" and event.status != "created":
+            self.say(f"! Isolated workspace unavailable for {task}: {event.message}")
+        elif kind == "execution.failed":
+            self.say(f"\u2717 Execution error: {event.status or 'unexpected failure'}")
+
+    def _minimal_file_activity(self, event: OrchestrationEvent) -> None:
+        path = event.relative_path or ""
+        if not path or any(part in path for part in _HIDDEN_PATH_PARTS):
+            return
+        key = event.task_key or "?"
+        shown = self._files_shown.get(key, 0)
+        if shown < _MAX_FILES_SHOWN:
+            self._files_shown[key] = shown + 1
+            self.say(f"  Editing {path}")
+
+    def tool_activity(self, task_key: str, tool: str, summary: str) -> None:
+        """One *executed* API-agent tool call (called from the worker thread)."""
+        argument = summary[len(tool) :].strip() if summary.startswith(tool) else summary
+        if self.verbose:
+            self.say(f"            [{task_key}] Tool: {summary}")
+            return
+        text = describe_tool(tool, argument)
+        if text != self._last_activity:
+            self._last_activity = text
+            self.say(f"  {text}")
+
+    def _handle_verbose(self, event: OrchestrationEvent) -> None:
         kind = event.event_type.value
         task = event.task_key
         agent = label(event.agent_id) if event.agent_id else None
@@ -627,6 +812,37 @@ def render_team(
     say()
 
 
+def render_header(
+    resolution: TeamResolution, goal: str, out: TextIO, *, planner: str | None = None
+) -> None:
+    """The short default header: who is working, in which mode, on what."""
+
+    def say(text: str = "") -> None:
+        print(text, file=out, flush=True)
+
+    pool = list(resolution.pool)
+    say()
+    say("KEYSTONE")
+    say()
+    by_agent = {m.agent_type: m for m in resolution.members}
+    if len(pool) == 1:
+        member = by_agent[pool[0]]
+        model = member.model.model
+        suffix = f" \u00b7 {model}" if model else ""
+        say(f"Using: {short_label(pool[0])}{suffix}")
+    elif pool:
+        say("Team: " + " + ".join(short_label(a) for a in pool))
+    for member in resolution.members:
+        if member.selected and not member.ready and not member.excluded:
+            say(f"! {short_label(member.agent_type)} skipped: {member.note}")
+    say(f"Mode: {resolution.mode.value.capitalize()}")
+    if planner:
+        say(f"Planner: {planner}")
+    say()
+    say(f"> {goal}")
+    say()
+
+
 async def _run_async(
     goal: str,
     workspace_root: str,
@@ -635,6 +851,7 @@ async def _run_async(
     out: TextIO,
     *,
     manager: str | None = None,
+    verbose: bool = False,
 ) -> int:
     from app.adapters.connection import ConnectionStatus
     from app.contracts.routing import RoutingConstraints
@@ -675,7 +892,11 @@ async def _run_async(
         # check the Connect Agent flow uses (see
         # `RegistryCandidateProvider._status_for`) for every in-scope runtime.
         readiness: dict[str, tuple[bool, str]] = {}
-        say("Verifying agent connections (live headless check)...")
+        say(
+            "Verifying agent connections (live headless check)..."
+            if verbose
+            else "Checking agents..."
+        )
         for agent_type in EXECUTION_AGENTS:
             item = items.get(agent_type)
             if agent_type == "openrouter":
@@ -705,28 +926,38 @@ async def _run_async(
                 state = await asyncio.to_thread(verify_agent, agent_type, settings, registry, cache)
                 connected = state.connection_status is ConnectionStatus.CONNECTED
                 readiness[agent_type] = (connected, readiness_note(connected, state.reason))
-        say()
+        if verbose:
+            say()
 
         models = {
             a: discover_model(a, profile_arguments=profile_arguments(settings, a))
             for a in EXECUTION_AGENTS
         }
         resolution = resolve_team(selection, readiness, models)
-        render_team(resolution, goal, out, planner=planner_name)
+        if verbose:
+            render_team(resolution, goal, out, planner=planner_name)
+        else:
+            render_header(resolution, goal, out, planner=planner_name if manager else None)
         if resolution.error:
             say(f"error: {resolution.error}")
+            for member in resolution.members:
+                if member.selected and not member.ready:
+                    say(f"  {short_label(member.agent_type)}: {member.note}")
             say("Check `keystone agents --verify`.")
             return EXIT_FAILED
 
         usable = list(resolution.pool)
         prefer = [a for a in preferred if a in usable]
-        if prefer:
-            say(f"Preference: {', '.join(label(a) for a in prefer)}")
-        say(
-            "Task isolation: "
-            + ("git worktrees enabled" if settings.worktree_isolation_enabled else "DISABLED")
-        )
-        say()
+        if verbose:
+            if prefer:
+                say(f"Preference: {', '.join(label(a) for a in prefer)}")
+            say(
+                "Task isolation: "
+                + ("git worktrees enabled" if settings.worktree_isolation_enabled else "DISABLED")
+            )
+            say()
+        elif not settings.worktree_isolation_enabled:
+            say("! Task isolation is DISABLED")
 
         execution_id = uuid.uuid4().hex
         request = OrchestrationRequest(
@@ -740,10 +971,6 @@ async def _run_async(
         )
         from app.adapters.openai_agent import set_activity_listener
 
-        def on_tool(task_key: str, tool: str, summary: str) -> None:
-            print(f"            [{task_key}] Tool: {summary}", file=out, flush=True)
-
-        set_activity_listener(on_tool)
         renderer = Renderer(
             out=out,
             plan_loader=load_plan_lines,
@@ -751,8 +978,11 @@ async def _run_async(
             model_loader=load_reported_models,
             model_defaults={m.agent_type: m.model for m in resolution.members},
             planner_name=planner_name if manager else None,
+            verbose=verbose,
+            multi_agent=len(usable) > 1,
             isolation_requested=settings.worktree_isolation_enabled,
         )
+        set_activity_listener(renderer.tool_activity)
         try:
             return await execute_and_render(
                 app.state.orchestration_execution_store,
@@ -799,21 +1029,28 @@ def _report(record: object, renderer: Renderer, say_fn: Callable[..., None]) -> 
     from app.engine.orchestration.models import OrchestrationOutcome
 
     result: OrchestrationResult | None = getattr(record, "result", None)
-    say_fn()
+    if renderer.verbose:
+        say_fn()
     if result is None:
         say_fn(f"FAILED: {getattr(record, 'error_summary', None) or 'no result produced'}")
         return EXIT_FAILED
 
-    say_fn(f"Agents used: {', '.join(label(a) for a in result.selected_agent_types) or 'none'}")
-    say_fn(f"Attempts: {result.attempt_count}   Recovery used: {result.recovery_used}")
-    if result.quality_verdict_status:
-        say_fn(f"Quality verdict: {result.quality_verdict_status}")
-    if result.verification_status is not None:
-        say_fn(f"Verification: {result.verification_status.value}")
-    for warning in result.warnings:
-        say_fn(f"Warning: {warning}")
-    if result.issue_codes:
-        say_fn(f"Issues: {', '.join(result.issue_codes)}")
+    if renderer.verbose:
+        say_fn(f"Agents used: {', '.join(label(a) for a in result.selected_agent_types) or 'none'}")
+        say_fn(f"Attempts: {result.attempt_count}   Recovery used: {result.recovery_used}")
+        if result.quality_verdict_status:
+            say_fn(f"Quality verdict: {result.quality_verdict_status}")
+        if result.verification_status is not None:
+            say_fn(f"Verification: {result.verification_status.value}")
+        for warning in result.warnings:
+            say_fn(f"Warning: {warning}")
+        if result.issue_codes:
+            say_fn(f"Issues: {', '.join(result.issue_codes)}")
+    else:
+        # Default view: only what helps the user act. Routine warnings stay hidden.
+        for warning in result.warnings:
+            if not any(noise in warning for noise in _NOISY_WARNINGS):
+                say_fn(f"! {warning}")
 
     outcome = result.outcome
     verified = outcome == OrchestrationOutcome.VERIFIED_SUCCESS
@@ -892,7 +1129,15 @@ def cmd_run(args: argparse.Namespace, out: TextIO | None = None) -> int:
     prepare_environment()
     try:
         return asyncio.run(
-            _run_async(goal, workspace_root, selection, preferred, out, manager=manager)
+            _run_async(
+                goal,
+                workspace_root,
+                selection,
+                preferred,
+                out,
+                manager=manager,
+                verbose=getattr(args, "verbose", False),
+            )
         )
     except KeyboardInterrupt:
         print(
@@ -956,6 +1201,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="your team, e.g. claude_code,antigravity (aliases: claude, agy, codex)",
     )
     run.add_argument("--manager", choices=["openrouter"], help="use OpenRouter as the planner")
+    run.add_argument(
+        "--verbose",
+        action="store_true",
+        help="show technical detail: models, worktrees, retries, routing, internal warnings",
+    )
     run.add_argument(
         "--prefer",
         help="comma-separated ranking preference inside the pool "

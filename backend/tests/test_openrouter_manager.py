@@ -155,7 +155,7 @@ def _event(kind, seq, **fields):
 
 def test_terminal_reports_a_failed_openrouter_plan_with_its_reason():
     buf = io.StringIO()
-    r = cli.Renderer(out=buf, planner_name=f"OpenRouter (openrouter:{MODEL})")
+    r = cli.Renderer(out=buf, verbose=True, planner_name=f"OpenRouter (openrouter:{MODEL})")
     warning = (
         "manager model failed (ManagerUnavailableError: openrouter authentication failed "
         "(HTTP 401)); using deterministic fallback"
@@ -169,7 +169,7 @@ def test_terminal_reports_a_failed_openrouter_plan_with_its_reason():
 
 def test_terminal_reports_a_successful_openrouter_plan_only_when_the_call_succeeded():
     ok = io.StringIO()
-    r = cli.Renderer(out=ok, planner_name="OpenRouter (m)")
+    r = cli.Renderer(out=ok, verbose=True, planner_name="OpenRouter (m)")
     r.handle(_event(OrchestrationEventType.MANAGER_COMPLETED, 1, status="True"))
     r.handle(_event(OrchestrationEventType.PLANNING_COMPLETED, 2, message="task_count=3"))
     assert "Planned by OpenRouter (m) (live model call succeeded)" in ok.getvalue()
@@ -177,7 +177,7 @@ def test_terminal_reports_a_successful_openrouter_plan_only_when_the_call_succee
     # `manager.completed` (status True) is emitted even when the call failed;
     # the following fallback event must prevent any "Planned by" claim.
     failed = io.StringIO()
-    r2 = cli.Renderer(out=failed, planner_name="OpenRouter (m)")
+    r2 = cli.Renderer(out=failed, verbose=True, planner_name="OpenRouter (m)")
     r2.handle(_event(OrchestrationEventType.MANAGER_COMPLETED, 1, status="True"))
     r2.handle(_event(OrchestrationEventType.MANAGER_FALLBACK, 2, message="manager model failed"))
     r2.handle(_event(OrchestrationEventType.PLANNING_COMPLETED, 3, message="task_count=3"))
@@ -186,6 +186,6 @@ def test_terminal_reports_a_successful_openrouter_plan_only_when_the_call_succee
 
 def test_without_a_configured_manager_the_old_deterministic_line_is_kept():
     buf = io.StringIO()
-    r = cli.Renderer(out=buf)
+    r = cli.Renderer(out=buf, verbose=True)
     r.handle(_event(OrchestrationEventType.MANAGER_FALLBACK, 1))
     assert "no LLM manager available" in buf.getvalue()

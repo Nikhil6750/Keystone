@@ -136,7 +136,7 @@ def _capture_run(monkeypatch, tmp_path, argv):
     """Run `cmd_run` with the heavy async part replaced by a recorder."""
     seen: dict[str, Any] = {}
 
-    async def fake_run(goal, root, selection, preferred, out, *, manager=None):
+    async def fake_run(goal, root, selection, preferred, out, *, manager=None, verbose=False):
         seen.update(selection=selection, preferred=preferred, manager=manager)
         return 0
 
@@ -314,6 +314,7 @@ def test_task_status_lines_show_agent_model_attempt_and_elapsed():
     buf = io.StringIO()
     r = cli.Renderer(
         out=buf,
+        verbose=True,
         titles={"T1": "Build frontend"},
         model_defaults={"claude_code": ModelInfo(None, "not_reported")},
         model_loader=lambda wf, t: ["claude-x"],
@@ -359,7 +360,7 @@ def test_heartbeat_prints_only_elapsed_time_and_is_rate_limited():
 
     now = [20.0]
     buf = io.StringIO()
-    r = cli.Renderer(out=buf, clock=lambda: now[0])
+    r = cli.Renderer(out=buf, verbose=True, clock=lambda: now[0])
     r.handle(beat(1, 20.0))
     now[0] = 25.0
     r.handle(beat(2, 5.0))  # < 15s since the last printed beat -> suppressed
@@ -411,7 +412,7 @@ def test_agents_table_shows_provider_and_model():
 
 def test_very_long_task_titles_are_truncated_for_display_only():
     long_title = "Create fizzbuzz " + "x" * 200
-    r = cli.Renderer(out=io.StringIO(), titles={"T1": long_title})
+    r = cli.Renderer(out=io.StringIO(), verbose=True, titles={"T1": long_title})
     shown = r._name("T1")
     assert shown.startswith("T1 · Create fizzbuzz") and shown.endswith("...")
     assert len(shown) <= len("T1 · ") + cli.MAX_TITLE_CHARS

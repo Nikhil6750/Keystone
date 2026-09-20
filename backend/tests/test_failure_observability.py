@@ -158,7 +158,9 @@ def _event(kind: OrchestrationEventType, **fields: Any) -> OrchestrationEvent:
 
 def test_cli_shows_failure_reason_and_skips_with_real_names() -> None:
     buf = io.StringIO()
-    renderer = cli.Renderer(out=buf, titles={"T2": "Build backend API", "T4": "Integrate"})
+    renderer = cli.Renderer(
+        out=buf, verbose=True, titles={"T2": "Build backend API", "T4": "Integrate"}
+    )
     renderer.handle(
         _event(
             OrchestrationEventType.STEP_FAILED,
@@ -220,7 +222,7 @@ async def test_only_actually_unresolved_tasks_are_reported_in_a_mixed_run(db_ses
 
 def test_cli_renders_reroute_health_and_second_attempt() -> None:
     buf = io.StringIO()
-    renderer = cli.Renderer(out=buf, titles={"T1": "Build frontend"})
+    renderer = cli.Renderer(out=buf, verbose=True, titles={"T1": "Build frontend"})
     renderer.handle(
         _event(
             OrchestrationEventType.STEP_FAILED,

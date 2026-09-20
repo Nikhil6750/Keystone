@@ -191,7 +191,7 @@ def _record(outcome: OrchestrationOutcome) -> Any:
 
 def _renderer() -> tuple[cli.Renderer, io.StringIO]:
     buf = io.StringIO()
-    return cli.Renderer(out=buf), buf
+    return cli.Renderer(out=buf, verbose=True), buf
 
 
 def test_verified_success_exits_zero() -> None:
@@ -300,7 +300,9 @@ async def test_cli_drives_real_orchestration_into_the_canonical_workspace(
     )
     request = _request(workspace_root)
     buf = io.StringIO()
-    renderer = cli.Renderer(out=buf, plan_loader=lambda wf: ["[1] planned-by-real-planner"])
+    renderer = cli.Renderer(
+        out=buf, verbose=True, plan_loader=lambda wf: ["[1] planned-by-real-planner"]
+    )
 
     code = await cli.execute_and_render(store, coordinator, request, renderer)
 
@@ -355,7 +357,7 @@ async def test_cli_failed_orchestration_exits_non_zero_and_leaves_workspace_clea
     )
     buf = io.StringIO()
     code = await cli.execute_and_render(
-        store, coordinator, _request(str(repo.resolve())), cli.Renderer(out=buf)
+        store, coordinator, _request(str(repo.resolve())), cli.Renderer(out=buf, verbose=True)
     )
 
     assert code == cli.EXIT_FAILED

@@ -16,11 +16,13 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.contracts.enums import AgentCapability
+from app.contracts.verification import VerificationStatus
 from app.engine.executor import StepExecutionRequest
 from app.engine.orchestration.models import OrchestrationOutcome, OrchestrationRequest
 from app.engine.orchestration.runtime import StaticCandidateProvider
 from app.engine.orchestration.service import EndToEndOrchestrationService
 from app.engine.registry import ExecutorRegistry
+from app.engine.verification.recovery import RecoveryAction
 from app.resilience.circuit_breaker import CircuitBreakerRegistry
 from tests.support.orchestration_fakes import build_candidate
 
@@ -221,11 +223,14 @@ async def test_e2e_multi_agent_certification_concurrency(
 
     result = await service.orchestrate(req)
 
-    assert result.outcome in (
-        OrchestrationOutcome.VERIFIED_SUCCESS,
-        OrchestrationOutcome.VERIFICATION_FAILED,
-        OrchestrationOutcome.NO_ELIGIBLE_ROUTE,
-    )
+    # These simulated agents write Node tests but no Python unittest suite,
+    # which the full-stack plan requires. Repeating those same writes cannot
+    # supply the missing evidence; bounded recovery must exhaust, not certify
+    # success from another runner's results or mere execution success.
+    assert result.outcome == OrchestrationOutcome.RECOVERY_EXHAUSTED
+    assert result.verification_status == VerificationStatus.INCONCLUSIVE
+    assert result.recovery_used is True
+    assert result.recovery_action == RecoveryAction.FAIL
 
     # Verify target workspace outputs
     assert os.path.exists(os.path.join(workspace, "index.html"))
@@ -268,8 +273,10 @@ async def test_e2e_reroute_unavailable_agent(db_session: Session, tmp_path: Path
 
     result = await service.orchestrate(req)
 
-    assert result.outcome in (
-        OrchestrationOutcome.VERIFIED_SUCCESS,
-        OrchestrationOutcome.VERIFICATION_FAILED,
-        OrchestrationOutcome.NO_ELIGIBLE_ROUTE,
-    )
+    # Availability permits execution, not acceptance: this fixed executor writes
+    # only Node tests while the fallback plan requires Python unittest evidence.
+    # Recovery repeats the same incomplete output and reaches its attempt limit.
+    assert result.outcome == OrchestrationOutcome.RECOVERY_EXHAUSTED
+    assert result.verification_status == VerificationStatus.INCONCLUSIVE
+    assert result.recovery_used is True
+    assert result.recovery_action == RecoveryAction.FAIL

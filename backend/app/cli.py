@@ -534,6 +534,20 @@ def cmd_agents(args: argparse.Namespace, out: TextIO | None = None) -> int:
         for a in EXECUTION_AGENTS
     }
     _print_agent_table(list_agent_availability(settings, registry, cache), out, models)
+    from app.integrations.openrouter import key_configured
+
+    configured = key_configured() and bool(os.environ.get("OPENROUTER_MODEL", "").strip())
+    print(
+        f"{'OpenRouter':<14} "
+        + (
+            "Configured (run `keystone providers` to verify tool support)"
+            if configured
+            else "Not configured (set OPENROUTER_API_KEY and OPENROUTER_MODEL)"
+        ),
+        file=out,
+    )
+    info = models["openrouter"]
+    print(f"{'':<14} Provider: {provider_of('openrouter')}   Model: {info.display}", file=out)
     return EXIT_OK
 
 

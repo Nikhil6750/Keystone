@@ -55,7 +55,9 @@ from app.engine.executor import StepExecutionRequest
 logger = logging.getLogger(__name__)
 
 NO_TOOL_SUPPORT = "Model is connected but does not support KeyStone execution tools."
-INVALID_TOOL_CALL = "Model returned a tool call, but it was not a valid one (wrong tool or arguments)."
+INVALID_TOOL_CALL = (
+    "Model returned a tool call, but it was not a valid one (wrong tool or arguments)."
+)
 _MAX_RESPONSE_BYTES = 2_000_000
 _MAX_MALFORMED_TOOL_CALLS = 2
 _MAX_TOOL_LOG = 60

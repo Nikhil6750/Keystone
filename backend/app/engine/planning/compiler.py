@@ -120,6 +120,41 @@ class TaskGraphCompilerV2:
 
         nodes = self._extract_concerns_and_build_dag(analysis)
 
+        # Every independently executed task needs the user's actual requirements.
+        # Later tasks cannot reconstruct these from generic phase labels or prose
+        # returned by an earlier agent.
+        for node in nodes:
+            command = node.verification_requirements.get("criteria", {}).get("command", "")
+            runner = (
+                "node"
+                if command.startswith("node ")
+                or (analysis["is_node"] and not analysis["is_python"])
+                else "unittest"
+            )
+            if goal_clean not in node.objective:
+                node.objective += f"\nUser goal: {goal_clean}"
+            if not node.verification_requirements:
+                node.objective += (
+                    "\nBefore completing this task, add and run automated acceptance tests "
+                    "that assert the behavior requested in the user goal. Include the "
+                    "implementation and its tests in this workspace."
+                )
+                node.verification_requirements = {
+                    "evaluator_type": BenchmarkEvaluatorType.UNIT_TEST,
+                    "criteria": {"runner": runner},
+                    "description": f"Acceptance tests for: {goal_clean}",
+                }
+            if (
+                node.verification_requirements.get("evaluator_type")
+                == BenchmarkEvaluatorType.UNIT_TEST
+            ):
+                node.verification_requirements["criteria"]["runner"] = runner
+                node.objective += (
+                    "\nUse Python standard-library unittest with test_*.py files"
+                    if runner == "unittest"
+                    else "\nUse Node's built-in test runner with *.test.js files"
+                ) + "; tests must execute assertions against the requested behavior."
+
         # Enforce parallel safety derivation from file ownership & overlaps
         self._derive_parallel_safety(nodes)
 
@@ -140,7 +175,9 @@ class TaskGraphCompilerV2:
 
         # Explicit target files extracted from goal
         explicit_files = re.findall(
-            r"\b[\w\.-]+\.(?:py|js|ts|tsx|jsx|html|css|json|sql|sh|md|yaml|yml)\b", lower_goal
+            r"\b[\w./\\-]+\.(?:py|js|ts|tsx|jsx|html|css|json|sql|sh|md|yaml|yml)\b",
+            goal,
+            flags=re.IGNORECASE,
         )
         if user_constraints and "target_files" in user_constraints:
             explicit_files.extend(user_constraints["target_files"])
@@ -235,7 +272,6 @@ class TaskGraphCompilerV2:
                 "rest",
                 "service",
             }
-            or any(f.endswith(".py") for f in explicit_files)
             or has_auth
         )
         has_tests_only = (
@@ -980,7 +1016,7 @@ class TaskGraphCompilerV2:
             return [t1, t2, t3]
 
         # Case 10: Backend service only
-        if analysis["has_backend"] or analysis["is_python"]:
+        if analysis["has_backend"]:
             target_files = explicit_files or ["server.py", "api.py"]
             t1 = CompiledTaskNode(
                 task_id="T1",
@@ -1047,8 +1083,8 @@ class TaskGraphCompilerV2:
         t1 = CompiledTaskNode(
             task_id="T1",
             task_type="code_generation",
-            title="Implement core functionality",
-            objective=f"Build main implementation for: {goal}",
+            title=goal,
+            objective=f"Implement the requested change exactly: {goal}",
             dependencies=[],
             required_capabilities=[AgentCapability.CODE_GENERATION, AgentCapability.FILE_EDITING],
             preferred_capabilities=[AgentCapability.DEBUGGING],
@@ -1061,8 +1097,8 @@ class TaskGraphCompilerV2:
         t2 = CompiledTaskNode(
             task_id="T2",
             task_type="test_generation",
-            title="Add test suite",
-            objective="Add automated tests verifying implemented features.",
+            title=f"Test: {goal}",
+            objective=f"Add acceptance tests asserting the requested behavior: {goal}",
             dependencies=["T1"],
             required_capabilities=[AgentCapability.TEST_GENERATION, AgentCapability.FILE_EDITING],
             preferred_capabilities=[],
@@ -1079,8 +1115,8 @@ class TaskGraphCompilerV2:
         t3 = CompiledTaskNode(
             task_id="T3",
             task_type="objective_verification",
-            title="Final verification",
-            objective="Run verification and confirm all requirements are met.",
+            title=f"Verify: {goal}",
+            objective=f"Run acceptance tests and confirm the requested result: {goal}",
             dependencies=["T2"],
             required_capabilities=[AgentCapability.FILE_EDITING],
             preferred_capabilities=[],

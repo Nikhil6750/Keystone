@@ -96,7 +96,7 @@ def compile_workflow_create(
     return WorkflowCreate(
         name=name or plan.goal,
         description=plan.goal,
-        input_payload={"plan_id": plan.plan_id},
+        input_payload={"plan_id": plan.plan_id, "goal": plan.goal},
         steps=steps,
     )
 

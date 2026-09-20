@@ -153,7 +153,7 @@ from app.engine.verification.recovery import (
 )
 from app.engine.verification.verifier import verify_one
 from app.engine.workflow_engine import WorkflowEngine
-from app.models.enums import AttemptStatus, WorkflowStatus
+from app.models.enums import AttemptStatus, StepStatus, WorkflowStatus
 from app.models.step_attempt import StepAttempt
 from app.models.workflow import Workflow
 from app.models.workflow_step import WorkflowStep
@@ -279,6 +279,8 @@ class EndToEndOrchestrationService:
         # Stage 9D Software Quality Factory Wiring
         self._quality_coordinator = quality_coordinator
         self._quality_runs_by_task_key: dict[str, QualityRun] = {}
+        self._task_execution_statuses: dict[str, StepStatus] = {}
+        self._task_verification_statuses: dict[str, VerificationStatus] = {}
 
         # Stage 9E Engineering Intelligence Graph Wiring
         self._intelligence_builder = intelligence_builder
@@ -324,6 +326,8 @@ class EndToEndOrchestrationService:
         execution_id = request.request_id
         self._last_quality_run = None
         self._quality_runs_by_task_key.clear()
+        self._task_execution_statuses.clear()
+        self._task_verification_statuses.clear()
         # Already validated by `OrchestrationRequest`'s own field validator
         # (absolute, exists, is a directory) -- read once here and handed
         # to every `WorkflowEngine` this orchestration constructs (Phase D
@@ -433,6 +437,8 @@ class EndToEndOrchestrationService:
                 "workflow creation/execution failed at the persistence layer"
             ) from exc
 
+        self._record_task_execution_statuses(workflow, step_to_task)
+
         if workflow.status == WorkflowStatus.FAILED and not results:
             result = self._result(
                 request,
@@ -510,8 +516,30 @@ class EndToEndOrchestrationService:
             status="recorded" if retrieval_feedback_recorded else "not_recorded",
         )
 
-        outcome = self._determine_outcome(aggregated, recovery_action)
+        required_tasks_succeeded = bool(plan.tasks) and all(
+            self._task_execution_statuses.get(task.key) == StepStatus.SUCCEEDED
+            and (
+                task.expected_outcome is None
+                or self._task_verification_statuses.get(task.key) == VerificationStatus.PASSED
+            )
+            for task in plan.tasks
+        )
+        outcome = self._determine_outcome(
+            aggregated,
+            recovery_action,
+            required_tasks_succeeded=(
+                required_tasks_succeeded and final_workflow.status == WorkflowStatus.SUCCEEDED
+            ),
+        )
         attempt_count = self._count_attempts(final_workflow)
+
+        integrated = await self._finalize_task_workspace(
+            execution_id, succeeded=outcome == OrchestrationOutcome.VERIFIED_SUCCESS
+        )
+        if outcome == OrchestrationOutcome.VERIFIED_SUCCESS and not integrated:
+            outcome = OrchestrationOutcome.RUNTIME_FAILURE
+            warnings.append("final work was not integrated into the canonical workspace")
+            issue_codes.append("FINAL_INTEGRATION_FAILED")
 
         result = self._result(
             request,
@@ -533,9 +561,6 @@ class EndToEndOrchestrationService:
             retrieval_feedback_recorded=retrieval_feedback_recorded,
         )
         self._project_engineering_intelligence(final_workflow.id, step_to_task)
-        await self._finalize_task_workspace(
-            execution_id, succeeded=outcome == OrchestrationOutcome.VERIFIED_SUCCESS
-        )
         await self._emit_execution_completed(execution_id, result)
         return result
 
@@ -555,7 +580,7 @@ class EndToEndOrchestrationService:
             safe_issue_codes=result.issue_codes,
         )
 
-    async def _finalize_task_workspace(self, execution_id: str, *, succeeded: bool) -> None:
+    async def _finalize_task_workspace(self, execution_id: str, *, succeeded: bool) -> bool:
         """Merges the integration candidate into the canonical workspace
         (only when `succeeded`) and always cleans up this execution's
         worktrees -- called from every `orchestrate()` exit path (Task
@@ -566,8 +591,8 @@ class EndToEndOrchestrationService:
         `_phase_e_verify_and_recover` already offloads its own blocking
         work."""
         if self._task_workspace is None:
-            return
-        await asyncio.to_thread(self._task_workspace.finalize, succeeded=succeeded)
+            return True  # Legacy execution writes directly into its workspace.
+        final = await asyncio.to_thread(self._task_workspace.finalize, succeeded=succeeded)
         for event in self._task_workspace.drain_events():
             await self._emit(
                 execution_id,
@@ -578,6 +603,7 @@ class EndToEndOrchestrationService:
                 safe_issue_codes=event.safe_issue_codes,
                 status=event.status,
             )
+        return final.merged_to_canonical
 
     async def _emit_step_events(
         self, execution_id: str, workflow: Workflow, step_to_task: dict[str, TaskSpec]
@@ -916,10 +942,11 @@ class EndToEndOrchestrationService:
         )
 
         def resolver(step: WorkflowStep, attempt: StepAttempt) -> VerificationStatus | None:
-            if attempt.status != AttemptStatus.SUCCEEDED:
-                return None
             task = step_to_task.get(step.id)
             if task is None:
+                return None
+            self._task_verification_statuses.pop(task.key, None)
+            if attempt.status != AttemptStatus.SUCCEEDED:
                 return None
 
             effective_attempt_number = attempt.attempt_number + attempt_number_offset
@@ -1055,7 +1082,7 @@ class EndToEndOrchestrationService:
                 # decides what happens next, exactly as it already does for
                 # any other verification failure.
                 integration = task_workspace.integrate(task.key)
-                if integration.status == "conflict":
+                if integration.status != "integrated":
                     from app.contracts.enums import BenchmarkEvaluatorType
 
                     conflict_summary = (
@@ -1089,6 +1116,7 @@ class EndToEndOrchestrationService:
 
             if result is not None:
                 results_out[step.id] = result
+                self._task_verification_statuses[task.key] = result.status
                 return result.status
             return None
 
@@ -1345,6 +1373,7 @@ class EndToEndOrchestrationService:
             )
             return None
         learning_event_ids = self._collect_learning_event_ids(executed)
+        self._record_task_execution_statuses(executed, new_step_to_task)
         return (
             executed,
             new_step_to_task,
@@ -1553,14 +1582,32 @@ class EndToEndOrchestrationService:
 
     # --- Shared helpers -----------------------------------------------------
 
+    def _record_task_execution_statuses(
+        self, workflow: Workflow, step_to_task: dict[str, TaskSpec]
+    ) -> None:
+        # Recovery workflows contain only a subset of the original plan.
+        # Keep the latest actual step state for every original task, including
+        # skipped, cancelled, and compensated steps with older passing attempts.
+        for step in workflow.steps:
+            task = step_to_task.get(step.id)
+            if task is not None:
+                self._task_execution_statuses[task.key] = step.status
+
     @staticmethod
     def _determine_outcome(
-        aggregated: AggregatedVerification | None, recovery_action: RecoveryAction | None
+        aggregated: AggregatedVerification | None,
+        recovery_action: RecoveryAction | None,
+        *,
+        required_tasks_succeeded: bool,
     ) -> OrchestrationOutcome:
         if aggregated is None:
             return OrchestrationOutcome.RUNTIME_FAILURE
         if aggregated.overall_status == VerificationStatus.PASSED:
-            return OrchestrationOutcome.VERIFIED_SUCCESS
+            return (
+                OrchestrationOutcome.VERIFIED_SUCCESS
+                if required_tasks_succeeded
+                else OrchestrationOutcome.RUNTIME_FAILURE
+            )
         if recovery_action == RecoveryAction.HUMAN_REVIEW:
             return OrchestrationOutcome.HUMAN_REVIEW_REQUIRED
         if recovery_action == RecoveryAction.FAIL:

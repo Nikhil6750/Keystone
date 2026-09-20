@@ -169,15 +169,16 @@ def _run_python_tests(executor: CommandExecutor, workspace_root: str) -> dict[st
     return evidence
 
 
-def _collect_test_evidence(executor: CommandExecutor, workspace_root: str) -> dict[str, Any]:
-    """Deterministic runner selection: Node test files (if any) take
-    priority over Python test files -- a project is never both at once in
-    practice, and this order is fixed, not content-dependent."""
+def _collect_test_evidence(
+    executor: CommandExecutor, workspace_root: str, runner: str | None = None
+) -> dict[str, Any]:
+    """Honor the planned runner in both verification paths. Without an
+    explicit runner, retain deterministic Node-then-Python discovery."""
     root = Path(workspace_root)
     node_files = _discover_node_test_files(root)
-    if node_files:
+    if node_files and runner in (None, "node"):
         return _run_node_tests(executor, workspace_root, node_files)
-    if _discover_python_test_files(root):
+    if _discover_python_test_files(root) and runner in (None, "unittest"):
         return _run_python_tests(executor, workspace_root)
     return {}
 
@@ -281,7 +282,9 @@ class WorkspaceEvidenceCollector:
             if {"exit_code", "tests_total", "tests_failed"} <= existing.keys():
                 collected = {}
             else:
-                collected = _collect_test_evidence(self._executor, self._workspace_root)
+                collected = _collect_test_evidence(
+                    self._executor, self._workspace_root, expected.criteria.get("runner")
+                )
         elif expected.evaluator_type is BenchmarkEvaluatorType.BUILD:
             if "exit_code" in existing:
                 collected = {}

@@ -481,7 +481,10 @@ class TaskWorkspaceCoordinator:
             if state.integrated and state.result is not None:
                 return state.result
 
-            files_changed = self._commit_pending_changes_locked(state)
+            try:
+                files_changed = self._commit_pending_changes_locked(state)
+            except (OSError, subprocess.SubprocessError):
+                return IntegrationOutcome(status="error")
             commit_sha = self._rev_parse_locked(state.path, "HEAD")
 
             self._record_event(
@@ -490,6 +493,8 @@ class TaskWorkspaceCoordinator:
                 message=f"integrating {len(files_changed)} file(s) from '{task_key}'",
             )
             self._ensure_candidate_worktree_locked()
+            if not self._candidate_created:
+                return IntegrationOutcome(status="error")
             merge_result = _run_git(
                 ["merge", "--no-ff", "-m", f"Keystone: integrate task '{task_key}'", state.branch],
                 cwd=self._candidate_path,
@@ -522,8 +527,9 @@ class TaskWorkspaceCoordinator:
             return outcome
 
     def _commit_pending_changes_locked(self, state: _TaskState) -> list[str]:
-        _run_git(["add", "-A"], cwd=state.path)
+        _run_git(["add", "-A"], cwd=state.path).check_returncode()
         status = _run_git(["status", "--porcelain"], cwd=state.path)
+        status.check_returncode()
         changed = _parse_porcelain_paths(status.stdout)
         if changed:
             _run_git(
@@ -537,7 +543,7 @@ class TaskWorkspaceCoordinator:
                     f"Keystone: task '{state.branch}' changes",
                 ],
                 cwd=state.path,
-            )
+            ).check_returncode()
         return changed
 
     def _rev_parse_locked(self, cwd: str, ref: str) -> str | None:

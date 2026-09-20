@@ -361,3 +361,15 @@ async def test_cli_failed_orchestration_exits_non_zero_and_leaves_workspace_clea
     assert code == cli.EXIT_FAILED
     assert "VERIFIED_SUCCESS" not in buf.getvalue()
     assert not (repo / "add.js").exists(), "failed work must never reach the canonical workspace"
+
+
+def test_prepare_environment_gives_real_tasks_a_realistic_timeout(monkeypatch, tmp_path) -> None:
+    import os
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    for key in ("KEYSTONE_AGENT_DEFAULT_TIMEOUT_SECONDS", "KEYSTONE_DATABASE_URL", "DATABASE_URL"):
+        os.environ.pop(key, None)
+    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+    cli.prepare_environment()
+    assert os.environ["KEYSTONE_AGENT_DEFAULT_TIMEOUT_SECONDS"] == "900"
+    assert "keystone.db" in os.environ["KEYSTONE_DATABASE_URL"]

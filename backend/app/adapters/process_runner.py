@@ -5,9 +5,11 @@ with `shell=False`. Only trusted, settings-derived executable names and
 argument lists reach this layer — workflow payloads never do.
 """
 
+import contextlib
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -104,6 +106,69 @@ def _cleanup_temp_dir(path: str) -> None:
             time.sleep(_CLEANUP_RETRY_BASE_DELAY_SECONDS * (attempt + 1))
 
 
+def _kill_process_tree(process: "subprocess.Popen[str]") -> None:
+    """Kill `process` *and every descendant*. Killing only the direct child
+    leaves grandchildren (e.g. a test server an agent started) holding the
+    stdout/stderr pipes open, which makes the parent's read block forever --
+    the classic `subprocess.run(timeout=...)` hang on Windows."""
+    with contextlib.suppress(Exception):
+        if os.name == "nt":
+            subprocess.run(  # noqa: S603 - fixed argv, no shell
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],  # noqa: S607
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        process.kill()
+
+
+def _run_bounded(
+    command: list[str],
+    *,
+    input: str | None = None,  # noqa: A002 - mirrors subprocess.run
+    stdin: int | None = None,
+    timeout: float | None = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    shell: bool = False,
+    **_ignored: object,
+) -> "subprocess.CompletedProcess[str]":
+    """`subprocess.run(capture_output=True, text=True)` with a timeout that
+    really terminates the whole process tree and never blocks afterwards."""
+    extra: dict[str, object] = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}  # type: ignore[attr-defined]
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    process = subprocess.Popen(  # noqa: S603 - argv list, shell=False
+        command,
+        stdin=subprocess.PIPE if input is not None else stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=cwd,
+        env=env,
+        shell=shell,
+        **extra,  # type: ignore[arg-type]
+    )
+    try:
+        stdout, stderr = process.communicate(input=input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(process)
+        with contextlib.suppress(Exception):
+            process.communicate(timeout=10)
+        raise
+    except BaseException:
+        _kill_process_tree(process)
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def _restricted_environment(overrides: dict[str, str] | None) -> dict[str, str]:
     """A minimal inherited environment plus explicit, trusted overrides.
 
@@ -148,7 +213,7 @@ class SubprocessRunner:
         try:
             try:
                 if stdin_text is not None:
-                    completed = subprocess.run(
+                    completed = _run_bounded(
                         command,
                         input=stdin_text,
                         capture_output=True,
@@ -161,7 +226,7 @@ class SubprocessRunner:
                         shell=False,
                     )
                 else:
-                    completed = subprocess.run(
+                    completed = _run_bounded(
                         command,
                         stdin=subprocess.DEVNULL,
                         capture_output=True,

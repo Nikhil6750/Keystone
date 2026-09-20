@@ -116,6 +116,9 @@ def prepare_environment() -> None:
         "KEYSTONE_CLAUDE_CODE_ARGUMENTS",
         '["-p","--output-format","json","--permission-mode","bypassPermissions"]',
     )
+    # Real coding tasks routinely exceed the 60s library default and would be
+    # killed mid-work (reported as an agent timeout, then rerouted needlessly).
+    os.environ.setdefault("KEYSTONE_AGENT_DEFAULT_TIMEOUT_SECONDS", "900")
     os.environ.setdefault("LOG_LEVEL", "ERROR")
     logging.getLogger("app").setLevel(logging.ERROR)
 

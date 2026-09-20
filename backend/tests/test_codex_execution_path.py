@@ -34,7 +34,7 @@ def test_codex_coding_execution_is_writable_argv_only_and_uses_workspace_cwd(
     with (
         patch("app.adapters.factory.get_discovery_strategy", return_value=strategy),
         patch("app.adapters.process_runner.shutil.which", return_value=executable),
-        patch("app.adapters.process_runner.subprocess.run", return_value=completed) as run,
+        patch("app.adapters.process_runner._run_bounded", return_value=completed) as run,
     ):
         assert activate_agent(
             registry,

@@ -27,7 +27,7 @@ def test_shell_is_never_used() -> None:
     runner = SubprocessRunner()
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
-        patch("app.adapters.process_runner.subprocess.run", return_value=_completed()) as mock_run,
+        patch("app.adapters.process_runner._run_bounded", return_value=_completed()) as mock_run,
     ):
         runner.run(
             "mock", ["--flag"], stdin_text=None, timeout_seconds=5.0, max_output_characters=1000
@@ -39,7 +39,7 @@ def test_arguments_remain_a_list() -> None:
     runner = SubprocessRunner()
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
-        patch("app.adapters.process_runner.subprocess.run", return_value=_completed()) as mock_run,
+        patch("app.adapters.process_runner._run_bounded", return_value=_completed()) as mock_run,
     ):
         runner.run(
             "mock",
@@ -57,7 +57,7 @@ def test_prompt_passed_via_stdin_when_configured() -> None:
     runner = SubprocessRunner()
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
-        patch("app.adapters.process_runner.subprocess.run", return_value=_completed()) as mock_run,
+        patch("app.adapters.process_runner._run_bounded", return_value=_completed()) as mock_run,
     ):
         runner.run(
             "mock", [], stdin_text="hello prompt", timeout_seconds=5.0, max_output_characters=1000
@@ -70,7 +70,7 @@ def test_stdin_devnull_when_no_prompt_configured() -> None:
     runner = SubprocessRunner()
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
-        patch("app.adapters.process_runner.subprocess.run", return_value=_completed()) as mock_run,
+        patch("app.adapters.process_runner._run_bounded", return_value=_completed()) as mock_run,
     ):
         runner.run("mock", [], stdin_text=None, timeout_seconds=5.0, max_output_characters=1000)
     assert mock_run.call_args.kwargs["stdin"] is subprocess.DEVNULL
@@ -82,7 +82,7 @@ def test_timeout_maps_to_agent_timeout_error() -> None:
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
         patch(
-            "app.adapters.process_runner.subprocess.run",
+            "app.adapters.process_runner._run_bounded",
             side_effect=subprocess.TimeoutExpired(cmd=["mock"], timeout=5.0),
         ),
         pytest.raises(AgentTimeoutError),
@@ -110,7 +110,7 @@ def test_nonzero_exit_maps_to_agent_process_error() -> None:
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
         patch(
-            "app.adapters.process_runner.subprocess.run",
+            "app.adapters.process_runner._run_bounded",
             return_value=_completed(returncode=1, stderr="boom"),
         ),
         pytest.raises(AgentProcessError),
@@ -123,7 +123,7 @@ def test_oversized_output_is_rejected() -> None:
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
         patch(
-            "app.adapters.process_runner.subprocess.run",
+            "app.adapters.process_runner._run_bounded",
             return_value=_completed(stdout="x" * 100),
         ),
         pytest.raises(AgentOutputError),
@@ -143,7 +143,7 @@ def test_temporary_working_directory_is_cleaned_up() -> None:
     runner = SubprocessRunner()
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
-        patch("app.adapters.process_runner.subprocess.run", side_effect=_fake_run),
+        patch("app.adapters.process_runner._run_bounded", side_effect=_fake_run),
     ):
         runner.run("mock", [], stdin_text=None, timeout_seconds=5.0, max_output_characters=1000)
 
@@ -168,7 +168,7 @@ def test_explicit_cwd_is_used_verbatim_and_never_deleted(tmp_path: object) -> No
     runner = SubprocessRunner()
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
-        patch("app.adapters.process_runner.subprocess.run", side_effect=_fake_run),
+        patch("app.adapters.process_runner._run_bounded", side_effect=_fake_run),
     ):
         runner.run(
             "mock",
@@ -189,7 +189,7 @@ def test_explicit_cwd_survives_a_process_failure_without_being_deleted(tmp_path:
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
         patch(
-            "app.adapters.process_runner.subprocess.run",
+            "app.adapters.process_runner._run_bounded",
             return_value=_completed(returncode=1, stderr="boom"),
         ),
         pytest.raises(AgentProcessError),
@@ -226,7 +226,7 @@ def test_temp_directory_cleanup_survives_a_transient_windows_file_lock() -> None
 
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
-        patch("app.adapters.process_runner.subprocess.run", return_value=_completed(stdout="hi")),
+        patch("app.adapters.process_runner._run_bounded", return_value=_completed(stdout="hi")),
         patch("app.adapters.process_runner.shutil.rmtree", side_effect=_flaky_rmtree),
         patch("app.adapters.process_runner.time.sleep"),
     ):
@@ -248,7 +248,7 @@ def test_temp_directory_cleanup_gives_up_after_retries_without_raising() -> None
 
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
-        patch("app.adapters.process_runner.subprocess.run", return_value=_completed(stdout="hi")),
+        patch("app.adapters.process_runner._run_bounded", return_value=_completed(stdout="hi")),
         patch(
             "app.adapters.process_runner.shutil.rmtree", side_effect=_always_locked
         ) as mock_rmtree,
@@ -270,7 +270,7 @@ def test_cleanup_is_still_attempted_when_the_process_itself_fails() -> None:
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
         patch(
-            "app.adapters.process_runner.subprocess.run",
+            "app.adapters.process_runner._run_bounded",
             side_effect=subprocess.TimeoutExpired(cmd="mock", timeout=5.0),
         ),
         patch("app.adapters.process_runner.shutil.rmtree") as mock_rmtree,
@@ -315,10 +315,33 @@ def test_stderr_is_sanitized_and_bounded() -> None:
     with (
         patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
         patch(
-            "app.adapters.process_runner.subprocess.run",
+            "app.adapters.process_runner._run_bounded",
             return_value=_completed(returncode=1, stderr=long_stderr),
         ),
         pytest.raises(AgentProcessError) as excinfo,
     ):
         runner.run("mock", [], stdin_text=None, timeout_seconds=5.0, max_output_characters=10000)
     assert len(str(excinfo.value)) < len(long_stderr)
+
+
+def test_timeout_kills_the_whole_process_tree_and_never_hangs() -> None:
+    """A grandchild that keeps the output pipes open (e.g. a server an agent
+    started) must not make a timed-out call block forever."""
+    import sys
+    import time
+
+    script = (
+        "import subprocess, sys, time;"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']);"
+        "time.sleep(120)"
+    )
+    started = time.monotonic()
+    with pytest.raises(AgentTimeoutError):
+        SubprocessRunner().run(
+            sys.executable,
+            ["-c", script],
+            stdin_text=None,
+            timeout_seconds=2.0,
+            max_output_characters=1000,
+        )
+    assert time.monotonic() - started < 30

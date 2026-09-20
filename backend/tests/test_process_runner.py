@@ -345,3 +345,22 @@ def test_timeout_kills_the_whole_process_tree_and_never_hangs() -> None:
             max_output_characters=1000,
         )
     assert time.monotonic() - started < 30
+
+
+def test_urls_are_redacted_from_failure_diagnostics() -> None:
+    stderr = (
+        "Authentication required. Please visit: "
+        "https://accounts.google.com/o/oauth2/auth?client_id=abc&code_challenge=xyz to log in"
+    )
+    runner = SubprocessRunner()
+    with (
+        patch("app.adapters.process_runner.shutil.which", return_value="/usr/bin/mock"),
+        patch(
+            "app.adapters.process_runner._run_bounded",
+            return_value=_completed(returncode=1, stdout="", stderr=stderr),
+        ),
+        pytest.raises(AgentProcessError) as caught,
+    ):
+        runner.run("mock", [], stdin_text=None, timeout_seconds=5.0, max_output_characters=1000)
+    assert "oauth2" not in str(caught.value) and "code_challenge" not in str(caught.value)
+    assert "Authentication required" in str(caught.value)

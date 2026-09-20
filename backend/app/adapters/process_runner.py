@@ -8,6 +8,7 @@ argument lists reach this layer — workflow payloads never do.
 import contextlib
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -26,6 +27,7 @@ from app.adapters.exceptions import (
 logger = logging.getLogger(__name__)
 
 _STDERR_LIMIT = 300
+_URL_PATTERN = re.compile(r"https?://\S+")
 _ERROR_STDOUT_LIMIT = 20000
 _INHERITED_ENV_KEYS = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "HOME", "USERPROFILE")
 _CLEANUP_RETRY_ATTEMPTS = 5
@@ -74,7 +76,9 @@ class ProcessRunner(Protocol):
 
 def _bound_text(text: str, limit: int) -> str:
     """Sanitize and bound diagnostic text (e.g. stderr) before logging or persisting it."""
-    stripped = text.strip()
+    # A CLI's auth-required message embeds a full OAuth URL (client id, PKCE
+    # challenge); never let one reach logs, events or the terminal.
+    stripped = _URL_PATTERN.sub("<url>", text).strip()
     if len(stripped) <= limit:
         return stripped
     return stripped[:limit] + "... [truncated]"

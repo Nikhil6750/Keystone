@@ -1,0 +1,619 @@
+"""KeyStone terminal front-end: ``keystone run "<prompt>"`` / ``keystone agents``.
+
+A deliberately thin surface over the *existing* orchestration stack -- it
+builds no planner, router, scheduler, worktree or quality logic of its own.
+`run` boots the same application lifespan the HTTP API uses (so the
+`EndToEndOrchestrationService`, task worktree isolation, Stage 9D quality
+factory and Stage 9E intelligence graph are wired identically), submits one
+`OrchestrationRequest` through the same `OrchestrationExecutionCoordinator`
+the API uses, and renders the real `OrchestrationEvent` stream. Nothing
+printed is invented: every line is derived from an event, the persisted
+workflow, or the final `OrchestrationResult`.
+
+Runtime discovery reuses `app.services.runtime_discovery` /
+`app.adapters.factory.activate_agent` (the "zero-config" connection system),
+so users never set ``KEYSTONE_*_ENABLED`` variables by hand.
+
+Exit codes: 0 = VERIFIED_SUCCESS, 1 = orchestration failed / not verified,
+2 = usage or unsafe/unusable workspace, 130 = interrupted.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import subprocess
+import sys
+import uuid
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, TextIO
+
+if TYPE_CHECKING:
+    from app.core.config import Settings
+    from app.engine.orchestration.events import OrchestrationEvent
+    from app.engine.orchestration.execution import (
+        OrchestrationExecutionCoordinator,
+        OrchestrationExecutionStore,
+    )
+    from app.engine.orchestration.models import OrchestrationRequest, OrchestrationResult
+    from app.engine.registry import ExecutorRegistry
+    from app.services.agent_availability import AgentAvailability
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_INTERRUPTED = 130
+
+# Demo routing *preference* (soft: it only feeds `RoutingConstraints.
+# preferred_agent_types`, which the existing Router scores -- it never forces
+# an assignment). Override with `--prefer` or KEYSTONE_PREFERRED_AGENTS.
+DEFAULT_PREFERRED_AGENTS = ("codex", "claude_code")
+# Runtimes left out of the routing pool by default. Antigravity's headless
+# verification passes, but real coding tasks returned empty output on this
+# machine (tripping its circuit breaker), so it is opt-in: `--exclude none`.
+DEFAULT_EXCLUDED_AGENTS = ("antigravity",)
+
+_AGENT_ORDER = ("claude_code", "codex", "antigravity", "gemini")
+_LABELS = {
+    "claude_code": "Claude Code",
+    "codex": "Codex",
+    "antigravity": "Antigravity",
+    "gemini": "Gemini",
+    "demo": "Demo",
+}
+_ALIASES = {
+    "claude": "claude_code",
+    "claude-code": "claude_code",
+    "claudecode": "claude_code",
+    "agy": "antigravity",
+}
+
+
+def label(agent_type: str | None) -> str:
+    if not agent_type:
+        return "?"
+    return _LABELS.get(agent_type, agent_type)
+
+
+def normalize_agent_list(raw: str | Iterable[str] | None) -> list[str]:
+    """Parse ``codex,claude`` style input into canonical agent types."""
+    if raw is None:
+        return []
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    out: list[str] = []
+    for item in items:
+        name = item.strip().lower()
+        if not name:
+            continue
+        name = _ALIASES.get(name, name)
+        if name not in out:
+            out.append(name)
+    return out
+
+
+# --- environment / runtime bootstrap ---------------------------------------
+
+
+def prepare_environment() -> None:
+    """Must run before `app.core.config` is first imported: keeps KeyStone's
+    own state DB out of the user's project (the default ``./keystone.db``
+    would otherwise be created inside whatever repo the CLI runs in) and
+    keeps INFO/WARNING logging off the terminal."""
+    if not any(k in os.environ for k in ("KEYSTONE_DATABASE_URL", "DATABASE_URL")):
+        state_dir = Path.home() / ".keystone"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["KEYSTONE_DATABASE_URL"] = f"sqlite:///{(state_dir / 'keystone.db').as_posix()}"
+    # Claude's default `acceptEdits` mode blocks Bash, so a headless task can
+    # never run tests. Agents only ever run inside their own task worktree
+    # (never the canonical repo), which is where full execute access is
+    # granted per the demo policy. Any explicit KEYSTONE_CLAUDE_CODE_ARGUMENTS
+    # wins.
+    os.environ.setdefault(
+        "KEYSTONE_CLAUDE_CODE_ARGUMENTS",
+        '["-p","--output-format","json","--permission-mode","bypassPermissions"]',
+    )
+    os.environ.setdefault("LOG_LEVEL", "ERROR")
+    logging.getLogger("app").setLevel(logging.ERROR)
+
+
+def activate_installed_agents(
+    registry: ExecutorRegistry, settings: Settings
+) -> dict[str, str | None]:
+    """Zero-config connection: register every runtime the discovery system
+    reports as installed *and* execution-capable. Returns
+    ``{agent_type: error-or-None}``; nothing is faked -- an agent that cannot
+    be activated is simply left unregistered."""
+    from app.adapters.factory import activate_agent
+
+    results: dict[str, str | None] = {}
+    for agent_type in _AGENT_ORDER:
+        try:
+            ok = activate_agent(registry, settings, agent_type)
+            results[agent_type] = None if ok else "not activatable"
+        except Exception as exc:  # noqa: BLE001 - one bad runtime must not block others
+            results[agent_type] = type(exc).__name__
+    return results
+
+
+def describe_availability(item: AgentAvailability) -> str:
+    """Map the existing availability report onto a short user-facing status."""
+    from app.adapters.connection import AuthenticationStatus, InstallationStatus
+
+    if item.installation_status is not InstallationStatus.INSTALLED:
+        return "Not installed"
+    if not item.execution_supported:
+        return "Runtime unavailable (installed, but not invokable as a headless agent)"
+    if item.authentication_status is AuthenticationStatus.UNAUTHENTICATED:
+        return "Sign-in required"
+    if not item.registered:
+        return "Installed (not activated)"
+    if item.authentication_status is AuthenticationStatus.AUTHENTICATED:
+        return "Connected"
+    return "Installed (sign-in unverified; use `keystone agents --verify`)"
+
+
+def is_usable(item: AgentAvailability) -> bool:
+    from app.adapters.connection import AuthenticationStatus, InstallationStatus
+
+    return (
+        item.registered
+        and item.execution_supported
+        and item.installation_status is InstallationStatus.INSTALLED
+        and item.authentication_status is not AuthenticationStatus.UNAUTHENTICATED
+    )
+
+
+def _cli_agent_items(items: Sequence[AgentAvailability]) -> list[AgentAvailability]:
+    return [i for i in items if i.agent_type in _AGENT_ORDER]
+
+
+# --- workspace validation ---------------------------------------------------
+
+
+def _git(args: list[str], cwd: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - fixed argv, no shell
+        ["git", *args],  # noqa: S607
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def validate_workspace(path: str) -> tuple[str | None, str | None]:
+    """Return ``(workspace_root, error)``. The workspace is the current
+    directory and must itself be the root of an existing Git repository:
+    task isolation is Git-worktree based, and KeyStone will not `git init`
+    (and baseline-commit) an arbitrary folder on the user's behalf."""
+    root = Path(path).resolve()
+    if not root.is_dir():
+        return None, f"{root} is not a directory"
+    try:
+        probe = _git(["rev-parse", "--show-toplevel"], str(root))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git is unavailable ({type(exc).__name__}); KeyStone needs git"
+    if probe.returncode != 0:
+        return None, (
+            f"{root} is not inside a Git repository. Run `git init` (and commit) first, "
+            "or cd into an existing project."
+        )
+    top = Path(probe.stdout.strip()).resolve()
+    if top != root:
+        return None, f"run keystone from the repository root ({top}), not a subdirectory"
+    return str(root), None
+
+
+# --- event rendering --------------------------------------------------------
+
+
+@dataclass
+class Renderer:
+    """Turns real `OrchestrationEvent`s into terminal lines and remembers
+    just enough (what it actually saw) to gate the final verdict."""
+
+    out: TextIO
+    plan_loader: object | None = None  # callable(workflow_id) -> list[str] lines
+    isolation_requested: bool = True
+    saw_worktree_created: bool = False
+    saw_final_merge: bool = False
+    final_conflict_files: tuple[str, ...] = ()
+    saw_final_conflict: bool = False
+    saw_worktree_fallback: bool = False
+    step_status: dict[str, str] = field(default_factory=dict)
+    assignments: dict[str, str] = field(default_factory=dict)
+    _seen: set[int] = field(default_factory=set)
+
+    def say(self, text: str = "") -> None:
+        print(text, file=self.out, flush=True)
+
+    def handle(self, event: OrchestrationEvent) -> None:
+        if event.sequence in self._seen:
+            return
+        self._seen.add(event.sequence)
+        kind = event.event_type.value
+        task = event.task_key
+        agent = label(event.agent_id) if event.agent_id else None
+
+        if kind == "execution.started":
+            self.say("Analyzing goal...")
+        elif kind == "manager.fallback":
+            self.say("  (no LLM manager configured -- deterministic planner used)")
+        elif kind == "planning.completed":
+            count = event.message.split("=")[-1] if event.message else "?"
+            self.say(f"  Planner produced {count} task(s)")
+        elif kind == "routing.started":
+            self.say("Routing tasks to agents...")
+        elif kind == "routing.failed":
+            self.say("  ROUTING FAILED: no eligible agent for one or more tasks")
+        elif kind == "agent.selected" and task and event.agent_id:
+            self.assignments[task] = event.agent_id
+            self.say(f"  {task} -> {agent}")
+        elif kind == "workflow.created":
+            self._print_plan(event.workflow_id)
+        elif kind == "workflow.started":
+            self.say("Executing workflow...")
+        elif kind == "step.started":
+            self.say(f"  [run]  {task} ({agent})")
+        elif kind == "step.completed":
+            self.step_status[task or "?"] = "completed"
+            self.say(f"  [done] {task} ({agent})")
+        elif kind == "step.failed":
+            self.step_status[task or "?"] = "failed"
+            self.say(f"  [FAIL] {task} ({agent})")
+        elif kind == "file.activity":
+            who = f" ({agent})" if agent else ""
+            self.say(f"         file {event.activity or 'change'}: {event.relative_path}{who}")
+        elif kind == "workspace.created":
+            if event.status == "created":
+                self.saw_worktree_created = True
+                self.say(f"  worktree ready for {task}: {event.relative_path}")
+            else:
+                self.saw_worktree_fallback = True
+                self.say(f"  WARNING isolated worktree failed for {task}: {event.message}")
+        elif kind == "integration.started":
+            self.say(f"  integrating {task}...")
+        elif kind == "integration.completed":
+            if task is None and event.status == "merged":
+                self.saw_final_merge = True
+                self.say("Integrated into your workspace.")
+            else:
+                self.say(f"  integrated {task}")
+        elif kind == "integration.conflict":
+            files = ", ".join(event.safe_issue_codes) or "unknown files"
+            if task is None:
+                self.saw_final_conflict = True
+                self.final_conflict_files = event.safe_issue_codes
+                self.say(f"INTEGRATION CONFLICT with your workspace (left untouched): {files}")
+            else:
+                self.say(f"  INTEGRATION CONFLICT for {task}: {files}")
+        elif kind == "verification.started":
+            self.say("Verifying / running quality checks...")
+        elif kind == "verification.completed":
+            self.say(f"  verification: {event.verification_status or 'n/a'}")
+        elif kind == "recovery.started":
+            if event.previous_agent_id or event.new_agent_id:
+                self.say(
+                    f"Recovery: {task} rerouted {label(event.previous_agent_id)} -> "
+                    f"{label(event.new_agent_id)} ({event.reason_category or 'n/a'})"
+                )
+            else:
+                self.say("Recovery started...")
+        elif kind == "recovery.completed":
+            self.say("  recovery completed")
+        elif kind == "recovery.exhausted":
+            self.say("  recovery exhausted")
+        elif kind == "execution.failed":
+            self.say(f"EXECUTION ERROR: {event.status or 'unexpected failure'}")
+
+    def _print_plan(self, workflow_id: str | None) -> None:
+        self.say()
+        self.say("Plan:")
+        loader = self.plan_loader
+        lines = loader(workflow_id) if callable(loader) and workflow_id else []
+        if not lines:
+            self.say("  (plan details unavailable)")
+        for line in lines:
+            self.say(line)
+        self.say()
+
+
+def load_plan_lines(workflow_id: str) -> list[str]:
+    """Read the persisted workflow (real planner output, post-routing)."""
+    from app.database.session import SessionLocal
+    from app.services import workflow_service
+
+    db = SessionLocal()
+    try:
+        workflow = workflow_service.get_workflow(db, workflow_id)
+        if workflow is None:
+            return []
+        lines: list[str] = []
+        for i, step in enumerate(sorted(workflow.steps, key=lambda s: s.position), start=1):
+            payload = step.input_payload or {}
+            lines.append(f"[{i}] {step.name}")
+            lines.append(f"    Agent: {label(step.agent_type)}")
+            files = payload.get("target_files") or []
+            complexity = payload.get("estimated_complexity")
+            detail = []
+            if files:
+                detail.append("files: " + ", ".join(map(str, files[:6])))
+            if complexity:
+                detail.append(f"complexity: {complexity}")
+            if detail:
+                lines.append("    " + "; ".join(detail))
+        return lines
+    finally:
+        db.close()
+
+
+# --- commands ---------------------------------------------------------------
+
+
+def _print_agent_table(items: Sequence[AgentAvailability], out: TextIO) -> None:
+    for item in _cli_agent_items(items):
+        print(f"{label(item.agent_type):<14} {describe_availability(item)}", file=out)
+
+
+def cmd_agents(args: argparse.Namespace, out: TextIO | None = None) -> int:
+    out = out or sys.stdout
+    prepare_environment()
+    from app.adapters.connection import AgentConnectionCache
+    from app.core.config import get_settings
+    from app.engine.registry import ExecutorRegistry
+    from app.services.agent_availability import list_agent_availability
+    from app.services.agent_connection import verify_agent
+
+    settings = get_settings()
+    registry = ExecutorRegistry()
+    cache = AgentConnectionCache(cache_seconds=settings.agent_connection_cache_seconds)
+    activate_installed_agents(registry, settings)
+    if args.verify:
+        print("Verifying installed agents (live headless check)...", file=out, flush=True)
+        for agent_type in _AGENT_ORDER:
+            try:
+                registry.get(agent_type)
+            except Exception:  # noqa: BLE001 - not registered => nothing to verify
+                continue
+            verify_agent(agent_type, settings, registry, cache)
+    _print_agent_table(list_agent_availability(settings, registry, cache), out)
+    return EXIT_OK
+
+
+async def _run_async(
+    goal: str,
+    workspace_root: str,
+    preferred: list[str],
+    excluded: list[str],
+    out: TextIO,
+) -> int:
+    from app.adapters.connection import ConnectionStatus
+    from app.contracts.routing import RoutingConstraints
+    from app.core.config import get_settings
+    from app.engine.orchestration.models import OrchestrationRequest
+    from app.main import app, lifespan
+    from app.services.agent_availability import list_agent_availability
+    from app.services.agent_connection import verify_agent
+
+    settings = get_settings()
+
+    def say(text: str = "") -> None:
+        print(text, file=out, flush=True)
+
+    async with lifespan(app):
+        registry = app.state.executor_registry
+        activate_installed_agents(registry, settings)
+        cache = app.state.agent_connection_cache
+        candidates = [
+            i
+            for i in _cli_agent_items(list_agent_availability(settings, registry, cache))
+            if is_usable(i) and i.agent_type not in excluded
+        ]
+        # Routing only considers agents whose *live* connection was verified
+        # (see `RegistryCandidateProvider._status_for`): run the same real
+        # headless check the Connect Agent flow uses, once per agent.
+        usable: list[str] = []
+        say("Verifying agent connections (live headless check)...")
+        for item in candidates:
+            state = await asyncio.to_thread(
+                verify_agent, item.agent_type, settings, registry, cache
+            )
+            connected = state.connection_status is ConnectionStatus.CONNECTED
+            detail = (
+                "Connected" if connected else f"{state.connection_status.value}: {state.reason}"
+            )
+            say(f"  {label(item.agent_type):<14} {detail}")
+            if connected:
+                usable.append(item.agent_type)
+        for item in _cli_agent_items(list_agent_availability(settings, registry, cache)):
+            if item.agent_type not in {c.agent_type for c in candidates}:
+                say(f"  {label(item.agent_type):<14} {describe_availability(item)}")
+        if not usable:
+            say()
+            say("No connected agent runtime. Install and sign in to Claude Code or Codex,")
+            say("then check `keystone agents --verify`.")
+            return EXIT_FAILED
+        prefer = [a for a in preferred if a in usable]
+        say(
+            f"  Routing pool: {', '.join(label(a) for a in usable)}"
+            + (f" (preference: {', '.join(label(a) for a in prefer)})" if prefer else "")
+        )
+        say(
+            "  Task isolation: "
+            + ("git worktrees enabled" if settings.worktree_isolation_enabled else "DISABLED")
+        )
+        say()
+
+        execution_id = uuid.uuid4().hex
+        request = OrchestrationRequest(
+            request_id=execution_id,
+            goal=goal,
+            workspace_root=workspace_root,
+            available_agent_types=usable,
+            routing_constraints=RoutingConstraints(
+                preferred_agent_types=prefer, excluded_agent_types=excluded
+            ),
+        )
+        renderer = Renderer(
+            out=out,
+            plan_loader=load_plan_lines,
+            isolation_requested=settings.worktree_isolation_enabled,
+        )
+        say("KEYSTONE")
+        say()
+        return await execute_and_render(
+            app.state.orchestration_execution_store,
+            app.state.orchestration_execution_coordinator,
+            request,
+            renderer,
+        )
+
+
+async def execute_and_render(
+    store: OrchestrationExecutionStore,
+    coordinator: OrchestrationExecutionCoordinator,
+    request: OrchestrationRequest,
+    renderer: Renderer,
+) -> int:
+    """Submit `request` through the real coordinator, render every real event
+    as it arrives, and return the process exit code."""
+    execution_id = request.request_id
+    await coordinator.start(request)
+
+    terminal = {"execution.completed", "execution.failed", "execution.cancelled"}
+    async with store.subscribe(execution_id) as queue:
+        done = False
+        for event in await store.get_events(execution_id):
+            renderer.handle(event)
+            done = done or event.event_type.value in terminal
+        while not done:
+            item = await queue.get()
+            if item is None:  # slow-consumer drop: fall back to history
+                break
+            renderer.handle(item)
+            done = item.event_type.value in terminal
+    await coordinator.wait_for(execution_id)
+    for event in await store.get_events(execution_id):
+        renderer.handle(event)  # anything missed (dedup'd by sequence)
+
+    record = await store.get(execution_id)
+    return _report(record, renderer, renderer.say)
+
+
+def _report(record: object, renderer: Renderer, say_fn: Callable[..., None]) -> int:
+    from app.engine.orchestration.models import OrchestrationOutcome
+
+    result: OrchestrationResult | None = getattr(record, "result", None)
+    say_fn()
+    if result is None:
+        say_fn(f"FAILED: {getattr(record, 'error_summary', None) or 'no result produced'}")
+        return EXIT_FAILED
+
+    say_fn(f"Agents used: {', '.join(label(a) for a in result.selected_agent_types) or 'none'}")
+    say_fn(f"Attempts: {result.attempt_count}   Recovery used: {result.recovery_used}")
+    if result.quality_verdict_status:
+        say_fn(f"Quality verdict: {result.quality_verdict_status}")
+    if result.verification_status is not None:
+        say_fn(f"Verification: {result.verification_status.value}")
+    for warning in result.warnings:
+        say_fn(f"Warning: {warning}")
+    if result.issue_codes:
+        say_fn(f"Issues: {', '.join(result.issue_codes)}")
+
+    outcome = result.outcome
+    verified = outcome == OrchestrationOutcome.VERIFIED_SUCCESS
+    failed_tasks = sorted(k for k, v in renderer.step_status.items() if v == "failed")
+    if verified and failed_tasks:
+        # Defence in depth: never print VERIFIED_SUCCESS while a task's most
+        # recent execution failed, whatever the aggregate verifier said.
+        say_fn()
+        say_fn(f"Tasks whose last run failed: {', '.join(failed_tasks)}")
+        say_fn("STEP_FAILURES")
+        say_fn("The aggregate verifier passed, but a task failed; not reporting success.")
+        return EXIT_FAILED
+    if verified and renderer.saw_final_conflict:
+        say_fn()
+        say_fn("INTEGRATION_CONFLICT")
+        say_fn("Work verified but could not be merged into your workspace; it was left untouched.")
+        return EXIT_FAILED
+    if verified and renderer.saw_worktree_created and not renderer.saw_final_merge:
+        say_fn()
+        say_fn("INTEGRATION_INCOMPLETE")
+        say_fn("Work verified in isolation but no final merge into your workspace was reported.")
+        return EXIT_FAILED
+    say_fn()
+    say_fn(str(outcome.value).upper())
+    return EXIT_OK if verified else EXIT_FAILED
+
+
+def cmd_run(args: argparse.Namespace, out: TextIO | None = None) -> int:
+    out = out or sys.stdout
+    goal = " ".join(args.prompt).strip()
+    if not goal:
+        print("error: prompt must not be empty", file=sys.stderr)
+        return EXIT_USAGE
+    workspace_root, error = validate_workspace(args.workspace or os.getcwd())
+    if error or workspace_root is None:
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_USAGE
+    prepare_environment()
+    preferred = normalize_agent_list(
+        args.prefer
+        if args.prefer is not None
+        else os.environ.get("KEYSTONE_PREFERRED_AGENTS", ",".join(DEFAULT_PREFERRED_AGENTS))
+    )
+    excluded = normalize_agent_list(
+        args.exclude
+        if args.exclude is not None
+        else os.environ.get("KEYSTONE_EXCLUDED_AGENTS", ",".join(DEFAULT_EXCLUDED_AGENTS))
+    )
+    if excluded == ["none"]:
+        excluded = []
+    try:
+        return asyncio.run(_run_async(goal, workspace_root, preferred, excluded, out))
+    except KeyboardInterrupt:
+        print(
+            "\nInterrupted. Isolated worktrees may remain under .keystone/worktrees/.",
+            file=sys.stderr,
+        )
+        return EXIT_INTERRUPTED
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="keystone", description="KeyStone multi-agent orchestrator"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="orchestrate a goal in the current Git repository")
+    run.add_argument("prompt", nargs="+", help="what to build")
+    run.add_argument("--workspace", help="override workspace (default: current directory)")
+    run.add_argument(
+        "--prefer", help="comma-separated preferred agents (default: codex,claude_code)"
+    )
+    run.add_argument(
+        "--exclude",
+        help="comma-separated agents to exclude (default: antigravity; `none` = exclude nothing)",
+    )
+    run.set_defaults(func=cmd_run)
+
+    agents = sub.add_parser("agents", help="show detected agent runtimes")
+    agents.add_argument("--verify", action="store_true", help="live headless check of each agent")
+    agents.set_defaults(func=cmd_agents)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    args = build_parser().parse_args(argv)
+    code: int = args.func(args)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

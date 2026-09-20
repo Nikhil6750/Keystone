@@ -21,6 +21,9 @@ dev = [
     "mypy>=1.13.0",
 ]
 
+[project.scripts]
+keystone = "app.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",

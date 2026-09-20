@@ -55,6 +55,7 @@ from app.engine.executor import StepExecutionRequest
 logger = logging.getLogger(__name__)
 
 NO_TOOL_SUPPORT = "Model is connected but does not support KeyStone execution tools."
+INVALID_TOOL_CALL = "Model returned a tool call, but it was not a valid one (wrong tool or arguments)."
 _MAX_RESPONSE_BYTES = 2_000_000
 _MAX_MALFORMED_TOOL_CALLS = 2
 _MAX_TOOL_LOG = 60
@@ -375,6 +376,7 @@ class OpenAICompatibleAgentAdapter:
             completion = self._complete(messages, tools=[ping])
         except AgentAdapterError as exc:
             return ConnectionStatus.VERIFICATION_FAILED, str(exc)
+        # `content` may be null/empty here: a valid tool call is the answer.
         calls = completion.message.get("tool_calls") or []
         for call in calls:
             name, arguments, problem = self._parse_call(call)
@@ -383,6 +385,8 @@ class OpenAICompatibleAgentAdapter:
                     ConnectionStatus.CONNECTED,
                     "Verified: API reachable and the model made a valid tool call",
                 )
+        if calls:
+            return ConnectionStatus.VERIFICATION_FAILED, INVALID_TOOL_CALL
         return ConnectionStatus.VERIFICATION_FAILED, NO_TOOL_SUPPORT
 
 

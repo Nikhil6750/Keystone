@@ -173,13 +173,17 @@ async def check_connection(
         return OpenRouterStatus(True, model, False, text)
     try:
         payload = json.loads(response.body.decode("utf-8"))
-        choices = payload.get("choices") if isinstance(payload, dict) else None
-        content = choices[0]["message"]["content"] if choices else None
-        reported = payload.get("model") if isinstance(payload, dict) else None
-    except (UnicodeDecodeError, ValueError, KeyError, IndexError, TypeError):
+        message = payload["choices"][0]["message"]
+        reported = payload.get("model")
+    except (UnicodeDecodeError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         return OpenRouterStatus(True, model, False, "response was not a chat completion")
-    if not isinstance(content, str) or not content.strip():
-        return OpenRouterStatus(True, model, False, "response had no completion text")
+    if not isinstance(message, dict):
+        return OpenRouterStatus(True, model, False, "response was not a chat completion")
+    # A 2xx, well-formed completion proves endpoint, key and model id. It does
+    # NOT need visible text: a tool-capable or reasoning model may legitimately
+    # answer this tiny probe with `content: null` (tool_calls / spent its token
+    # budget reasoning). Tool capability is proven separately, strictly, by the
+    # execution-readiness probe -- never inferred from this one.
     return OpenRouterStatus(
         True,
         model,

@@ -281,3 +281,144 @@ def test_run_passes_the_manager_choice_through(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "validate_workspace", lambda p: (str(tmp_path), None))
     args = cli.build_parser().parse_args(["run", "goal", "--manager", "openrouter"])
     assert cli.cmd_run(args) == cli.EXIT_OK and seen["manager"] == "openrouter"
+
+
+# --- probe parsing: text is not required for readiness (regression) -------------------------
+
+
+def _completion_with(message):
+    return lambda request: httpx.Response(
+        200, json={"model": "vendor/m-1", "choices": [{"message": message}]}
+    )
+
+
+_TOOL_CALL_NULL_CONTENT = {
+    "content": None,
+    "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "keystone_ping", "arguments": "{}"}}
+    ],
+}
+
+
+async def test_connection_accepts_a_content_only_response(monkeypatch):
+    _configure(monkeypatch)
+    status = await openrouter.check_connection(_transport(_completion_with({"content": "OK"})))
+    assert status.connected is True and status.reported_model == "vendor/m-1"
+
+
+@pytest.mark.parametrize("content", [None, ""])
+async def test_connection_accepts_a_tool_call_response_with_null_or_empty_content(
+    monkeypatch, content
+):
+    _configure(monkeypatch)
+    message = {**_TOOL_CALL_NULL_CONTENT, "content": content}
+    status = await openrouter.check_connection(_transport(_completion_with(message)))
+    assert status.connected is True and status.detail == "connected"
+    assert SECRET not in repr(status)
+
+
+async def test_connection_only_proves_reachability_for_an_empty_completion(monkeypatch):
+    """Empty text no longer fails the *connection* check (a reasoning/tool model
+    can spend the 8-token probe budget); readiness and planning stay strict."""
+    _configure(monkeypatch)
+    status = await openrouter.check_connection(_transport(_completion_with({"content": None})))
+    assert status.connected is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"choices": []}, {"choices": [{}]}, {"choices": [{"message": "text"}]}, {"unexpected": 1}],
+)
+async def test_connection_still_rejects_a_response_that_is_not_a_chat_completion(monkeypatch, body):
+    _configure(monkeypatch)
+    status = await openrouter.check_connection(_transport(lambda r: httpx.Response(200, json=body)))
+    assert status.connected is False and "not a chat completion" in status.detail
+
+
+def _agent_probe(monkeypatch, message):
+    from app.adapters.connection import ConnectionStatus
+
+    _configure(monkeypatch)
+    agent, problem = openrouter.build_openrouter_agent(
+        transport=_agent_transport(_completion_with(message))
+    )
+    assert agent is not None, problem
+    status, reason = agent.verify_connection()
+    return status is ConnectionStatus.CONNECTED, reason
+
+
+def test_execution_readiness_accepts_a_valid_tool_call_with_null_content(monkeypatch):
+    def echo_token(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        token = body["messages"][0]["content"].split("token=")[1].split(".")[0]
+        call = {
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "keystone_ping", "arguments": json.dumps({"token": token})},
+        }
+        return httpx.Response(
+            200,
+            json={
+                "model": MODEL,
+                "choices": [{"message": {"content": None, "tool_calls": [call]}}],
+            },
+        )
+
+    _configure(monkeypatch)
+    agent, _ = openrouter.build_openrouter_agent(transport=_agent_transport(echo_token))
+    from app.adapters.connection import ConnectionStatus
+
+    assert agent.verify_connection()[0] is ConnectionStatus.CONNECTED
+
+
+@pytest.mark.parametrize(
+    ("message", "reason_fragment"),
+    [
+        ({"content": "I can't call tools"}, "does not support KeyStone execution tools"),
+        ({"content": None}, "does not support KeyStone execution tools"),
+        (
+            {
+                "content": None,
+                "tool_calls": [{"function": {"name": "keystone_ping", "arguments": "{bad"}}],
+            },
+            "not a valid one",
+        ),
+        (
+            {
+                "content": None,
+                "tool_calls": [{"function": {"name": "other_tool", "arguments": "{}"}}],
+            },
+            "not a valid one",
+        ),
+        (
+            {
+                "content": None,
+                "tool_calls": [
+                    {"function": {"name": "keystone_ping", "arguments": '{"token": "wrong"}'}}
+                ],
+            },
+            "not a valid one",
+        ),
+        ({"content": None, "tool_calls": ["garbage"]}, "not a valid one"),
+    ],
+)
+def test_execution_is_not_ready_without_a_genuinely_valid_tool_call(
+    monkeypatch, message, reason_fragment
+):
+    ready, reason = _agent_probe(monkeypatch, message)
+    assert ready is False and reason_fragment in reason
+    assert SECRET not in reason
+
+
+async def test_planner_still_requires_usable_output_and_rejects_tool_call_only(monkeypatch):
+    _configure(monkeypatch)
+    request = ManagerRequest.model_validate({"request_id": "r", "goal": "g"})
+    from app.engine.manager.errors import ManagerInvalidResponseError
+
+    for message in (_TOOL_CALL_NULL_CONTENT, {"content": None}, {"content": ""}):
+        manager, _ = openrouter.build_openrouter_manager(
+            transport=_transport(_completion_with(message))
+        )
+        with pytest.raises(ManagerInvalidResponseError) as caught:
+            await manager.propose(request)
+        assert SECRET not in str(caught.value)

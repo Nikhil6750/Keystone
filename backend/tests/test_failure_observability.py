@@ -180,8 +180,102 @@ def test_cli_shows_failure_reason_and_skips_with_real_names() -> None:
         )
     )
     text = buf.getvalue()
-    assert "[FAIL] Build backend API (Codex)" in text
-    assert f"reason: {_REASON}" in text
-    assert "[SKIP] Integrate (Claude Code)" in text
-    assert "reason: not run: required task failed (T2)" in text
+    assert "[FAIL]    T2 Build backend API" in text
+    assert "Agent: Codex" in text
+    assert f"Reason: {_REASON}" in text
+    assert "[SKIP]    T4 Integrate" in text
+    assert "Reason: not run: required task failed (T2)" in text
     assert renderer.step_status == {"T2": "failed", "T4": "failed"}
+
+
+class _MixedExecutor:
+    """T1 (frontend) and T3 (tests) fail; T2 (backend) succeeds."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def execute(self, request: Any) -> dict[str, Any]:
+        self.calls.append(request.step_name)
+        if request.step_name in ("Build frontend interface", "Write test suite"):
+            raise StepExecutionError(
+                "agent produced empty text output", error_type="AGENT_OUTPUT_ERROR"
+            )
+        return {**RICH_SUCCESS_OUTPUT, "metadata": {"execution_mode": "local_cli"}}
+
+
+async def test_only_actually_unresolved_tasks_are_reported_in_a_mixed_run(db_session):
+    """Real-run regression: T1/T3 failed, T2 succeeded, T4/T5 skipped. The
+    unresolved set must come from authoritative persisted step states, not
+    the orchestrator session's stale snapshot (which listed T1-T5)."""
+    result, sink = await _run(db_session, _MixedExecutor())
+
+    (completed,) = sink.of(OrchestrationEventType.VERIFICATION_COMPLETED)
+    unresolved = completed.message or ""
+    assert "T1" in unresolved and "T3" in unresolved
+    assert "T4" in unresolved and "T5" in unresolved
+    assert "T2" not in unresolved
+    assert result.outcome == OrchestrationOutcome.RUNTIME_FAILURE
+    assert any("T1, T3, T4, T5" in w for w in result.warnings)
+
+
+def test_cli_renders_reroute_health_and_second_attempt() -> None:
+    buf = io.StringIO()
+    renderer = cli.Renderer(out=buf, titles={"T1": "Build frontend"})
+    renderer.handle(
+        _event(
+            OrchestrationEventType.STEP_FAILED,
+            sequence=1,
+            task_key="T1",
+            agent_id="antigravity",
+            status="failed",
+            message="agent produced empty text output",
+        )
+    )
+    renderer.handle(
+        _event(
+            OrchestrationEventType.AGENT_HEALTH_CHANGED,
+            sequence=2,
+            agent_id="antigravity",
+            status="DEGRADED",
+        )
+    )
+    renderer.handle(
+        _event(
+            OrchestrationEventType.TASK_REROUTED,
+            sequence=3,
+            task_key="T1",
+            previous_agent_id="antigravity",
+            new_agent_id="claude_code",
+        )
+    )
+    renderer.handle(
+        _event(
+            OrchestrationEventType.STEP_STARTED,
+            sequence=4,
+            task_key="T1",
+            agent_id="claude_code",
+            attempt_number=2,
+        )
+    )
+    renderer.handle(
+        _event(
+            OrchestrationEventType.STEP_COMPLETED,
+            sequence=5,
+            task_key="T1",
+            agent_id="claude_code",
+        )
+    )
+    text = buf.getvalue()
+    for expected in (
+        "[FAIL]    T1 Build frontend",
+        "Agent: Antigravity",
+        "Reason: agent produced empty text output",
+        "Agent health: Antigravity -> DEGRADED",
+        "[REROUTE] T1 Build frontend",
+        "From: Antigravity",
+        "To: Claude Code",
+        "Attempt: 2",
+        "[done]    T1 Build frontend",
+    ):
+        assert expected in text
+    assert renderer.step_status == {"T1": "completed"}

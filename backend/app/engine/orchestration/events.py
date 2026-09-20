@@ -92,6 +92,9 @@ class OrchestrationEventType(StrEnum):
     VERIFICATION_STARTED = "verification.started"
     VERIFICATION_COMPLETED = "verification.completed"
 
+    TASK_REROUTED = "task.rerouted"
+    AGENT_HEALTH_CHANGED = "agent.health_changed"
+
     RECOVERY_STARTED = "recovery.started"
     RECOVERY_COMPLETED = "recovery.completed"
     RECOVERY_EXHAUSTED = "recovery.exhausted"

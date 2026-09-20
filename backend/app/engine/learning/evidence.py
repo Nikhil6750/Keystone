@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from app.contracts.passports import AgentPassportMetricBucket
+from app.engine.learning.aggregation import bucket_from_events
 from app.engine.learning.events import LearningEvent
 from app.engine.learning.passport import LearningPassport, rebuild_all_passports
 
@@ -71,4 +72,77 @@ def build_passport_evidence_provider(
     return PassportEvidenceProvider(passports=passports)
 
 
-__all__ = ["PassportEvidenceProvider", "build_passport_evidence_provider"]
+def _verified_bucket(events: list[LearningEvent]) -> AgentPassportMetricBucket:
+    """Execution metrics where a *success* means verification PASSED.
+
+    An execution that finished but was never verified, or failed
+    verification, is an execution but not a success -- so unverified or
+    failed work can never raise an agent's routing reliability."""
+    bucket = bucket_from_events(events)
+    metrics, verification = bucket.metrics, bucket.verification
+    successes = min(verification.verified_success_count, metrics.execution_count)
+    failures = min(
+        metrics.execution_count - successes,
+        metrics.failure_count + verification.verification_failure_count,
+    )
+    return AgentPassportMetricBucket(
+        execution_count=metrics.execution_count,
+        success_count=successes,
+        failure_count=failures,
+        median_latency_ms=metrics.median_latency_ms,
+        low_sample_size=metrics.low_sample_size,
+    )
+
+
+@dataclass(frozen=True)
+class VerifiedHistoryEvidenceProvider:
+    """`RoutingEvidenceProvider` built straight from raw persisted
+    `LearningEvent`s (the source of truth), counting VERIFIED successes only.
+    Feeds the existing Router's *ranking*; it never gates eligibility."""
+
+    overall: dict[str, AgentPassportMetricBucket] = field(default_factory=dict)
+    by_task_type: dict[tuple[str, str], AgentPassportMetricBucket] = field(default_factory=dict)
+    by_repository: dict[tuple[str, str], AgentPassportMetricBucket] = field(default_factory=dict)
+
+    def overall_metrics(self, agent_type: str) -> AgentPassportMetricBucket | None:
+        return self.overall.get(agent_type)
+
+    def task_type_metrics(
+        self, agent_type: str, task_type: str
+    ) -> AgentPassportMetricBucket | None:
+        return self.by_task_type.get((agent_type, task_type))
+
+    def repository_metrics(
+        self, agent_type: str, repository_id: str
+    ) -> AgentPassportMetricBucket | None:
+        return self.by_repository.get((agent_type, repository_id))
+
+    def cost_usd_estimate(self, agent_type: str) -> float | None:
+        return None
+
+
+def build_verified_history_evidence_provider(
+    events: list[LearningEvent],
+) -> VerifiedHistoryEvidenceProvider:
+    by_agent: dict[str, list[LearningEvent]] = {}
+    by_task: dict[tuple[str, str], list[LearningEvent]] = {}
+    by_repo: dict[tuple[str, str], list[LearningEvent]] = {}
+    for event in events:
+        by_agent.setdefault(event.agent_type, []).append(event)
+        if event.task_type:
+            by_task.setdefault((event.agent_type, event.task_type), []).append(event)
+        if event.repository_id:
+            by_repo.setdefault((event.agent_type, event.repository_id), []).append(event)
+    return VerifiedHistoryEvidenceProvider(
+        overall={k: _verified_bucket(v) for k, v in by_agent.items()},
+        by_task_type={k: _verified_bucket(v) for k, v in by_task.items()},
+        by_repository={k: _verified_bucket(v) for k, v in by_repo.items()},
+    )
+
+
+__all__ = [
+    "PassportEvidenceProvider",
+    "VerifiedHistoryEvidenceProvider",
+    "build_passport_evidence_provider",
+    "build_verified_history_evidence_provider",
+]

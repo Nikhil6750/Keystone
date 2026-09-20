@@ -260,18 +260,29 @@ class Renderer:
         elif kind == "workflow.started":
             self.say("Executing workflow...")
         elif kind == "step.started":
-            self.say(f"  [run]  {self._name(task)} ({agent})")
+            self.say(f"  [run]     {self._name(task)}")
+            self.say(f"            Agent: {agent}")
+            if (event.attempt_number or 1) > 1:
+                self.say(f"            Attempt: {event.attempt_number}")
         elif kind == "step.completed":
             self.step_status[task or "?"] = "completed"
-            self.say(f"  [done] {self._name(task)} ({agent})")
+            self.say(f"  [done]    {self._name(task)}")
+            self.say(f"            Agent: {agent}")
         elif kind == "step.failed":
             self.step_status[task or "?"] = "failed"
-            if event.status == "skipped":
-                self.say(f"  [SKIP] {self._name(task)} ({agent})")
-            else:
-                self.say(f"  [FAIL] {self._name(task)} ({agent})")
+            tag = "[SKIP]   " if event.status == "skipped" else "[FAIL]   "
+            self.say(f"  {tag} {self._name(task)}")
+            self.say(f"            Agent: {agent}")
             if event.message:
-                self.say(f"         reason: {event.message}")
+                self.say(f"            Reason: {event.message}")
+        elif kind == "task.rerouted":
+            self.step_status[task or "?"] = "rerouting"
+            self.say(f"  [REROUTE] {self._name(task)}")
+            self.say(f"            From: {label(event.previous_agent_id)}")
+            self.say(f"            To: {label(event.new_agent_id)}")
+            self.say("            Reason: previous runtime failure")
+        elif kind == "agent.health_changed":
+            self.say(f"  Agent health: {label(event.agent_id)} -> {event.status}")
         elif kind == "file.activity":
             who = f" ({agent})" if agent else ""
             self.say(f"         file {event.activity or 'change'}: {event.relative_path}{who}")
@@ -320,7 +331,8 @@ class Renderer:
             self.say(f"EXECUTION ERROR: {event.status or 'unexpected failure'}")
 
     def _name(self, task_key: str | None) -> str:
-        return self.titles.get(task_key or "", task_key or "?")
+        title = self.titles.get(task_key or "")
+        return f"{task_key} {title}" if title else (task_key or "?")
 
     def _print_plan(self, workflow_id: str | None) -> None:
         if callable(self.title_loader) and workflow_id:

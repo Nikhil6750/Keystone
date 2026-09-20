@@ -266,7 +266,7 @@ def test_renderer_prints_only_what_events_say() -> None:
     renderer.handle(_event(OrchestrationEventType.STEP_STARTED, 1, task_key="T1", agent_id="codex"))
     renderer.handle(_event(OrchestrationEventType.STEP_STARTED, 1, task_key="T1", agent_id="codex"))
     text = buf.getvalue()
-    assert text.count("[run]  T1 (Codex)") == 1  # dedup by sequence
+    assert text.count("[run]     T1") == 1  # dedup by sequence
     assert "T2" not in text
 
 

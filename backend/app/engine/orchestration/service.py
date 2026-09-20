@@ -119,6 +119,7 @@ from app.engine.orchestration.events import (
     OrchestrationEventType,
 )
 from app.engine.orchestration.evidence_collector import WorkspaceEvidenceCollector
+from app.engine.orchestration.health import AgentFailover
 from app.engine.orchestration.knowledge_adapter import (
     build_manager_knowledge_context,
     build_retrieval_observation,
@@ -136,6 +137,7 @@ from app.engine.quality.coordinator import QualityFactoryCoordinator
 from app.engine.quality.repair import QualityRepairManager
 from app.engine.registry import ExecutorRegistry
 from app.engine.routing.availability import CandidateAgent
+from app.engine.routing.evidence import RoutingEvidenceProvider
 from app.engine.routing.request_builder import build_routing_request
 from app.engine.routing.router import Router
 from app.engine.skills.adaptive_rag import SkillAdaptiveRAGTracker
@@ -158,6 +160,7 @@ from app.models.enums import AttemptStatus, StepStatus, WorkflowStatus
 from app.models.step_attempt import StepAttempt
 from app.models.workflow import Workflow
 from app.models.workflow_step import WorkflowStep
+from app.persistence.models import LearningEventRecord
 from app.persistence.service import LearningPersistenceService, build_event_id
 from app.resilience.circuit_breaker import CircuitBreakerOpenError, CircuitBreakerRegistry
 from app.resilience.retry import RetryPolicy
@@ -181,6 +184,11 @@ class _RoutingContext:
 
     request: RoutingRequest
     candidates: list[CandidateAgent]
+
+
+def _candidate_id(candidate: object) -> str:
+    descriptor = getattr(candidate, "descriptor", None)
+    return str(getattr(descriptor, "agent_type", "") or "")
 
 
 class EndToEndOrchestrationService:
@@ -235,7 +243,10 @@ class EndToEndOrchestrationService:
         self._production_retrieval_passports = production_retrieval_passports or {}
         self._retrieval_feedback_repository = retrieval_feedback_repository
         self._planner = planner or Planner()
+        self._router_is_default = router is None
         self._router = router or Router()
+        self._routing_contexts: dict[str, _RoutingContext] = {}
+        self._request: OrchestrationRequest | None = None
         self._manager_validator = manager_validator or ManagerProposalValidator()
         self._manager_orchestrator = manager_orchestrator or ManagerOrchestrator(
             manager_model=manager_model,
@@ -335,6 +346,12 @@ class EndToEndOrchestrationService:
         # and any recovery cycle), never re-derived from `goal` or any
         # other free-text field.
         self._workspace_root = request.workspace_root
+        self._request = request
+        if self._router_is_default:
+            # Existing learning pipeline (LearningEvent -> passport evidence ->
+            # Router): rank by this machine's *verified* history. Ranking only;
+            # eligibility (selected pool, exclusions, health) is untouched.
+            self._router = Router(evidence=self._load_verified_history_evidence())
         self._task_workspace = (
             TaskWorkspaceCoordinator(self._workspace_root, execution_id)
             if self._enable_worktree_isolation and self._workspace_root is not None
@@ -414,6 +431,7 @@ class EndToEndOrchestrationService:
             await self._emit_execution_completed(execution_id, result)
             return result
         agent_type_by_task_key, routing_context_by_task_key = routing
+        self._routing_contexts = routing_context_by_task_key
         selected_agent_types = tuple(sorted(set(agent_type_by_task_key.values())))
         for task_key, agent_type in agent_type_by_task_key.items():
             await self._emit(
@@ -439,6 +457,13 @@ class EndToEndOrchestrationService:
             ) from exc
 
         self._record_task_execution_statuses(workflow, step_to_task)
+        # Failover may have moved tasks to other agents: what actually ran
+        # (not the initial routing guess) is what downstream logic and the
+        # result must reflect.
+        agent_type_by_task_key = self._persisted_agents_by_task_key(
+            workflow, step_to_task, agent_type_by_task_key
+        )
+        selected_agent_types = tuple(sorted(set(agent_type_by_task_key.values())))
 
         if workflow.status == WorkflowStatus.FAILED and not results:
             result = self._result(
@@ -914,6 +939,7 @@ class EndToEndOrchestrationService:
                 event_sink=self._event_sink,
                 execution_id=execution_id,
                 event_sequence=self._event_sequence,
+                failover=self._build_failover(),
             )
             if watcher is not None:
                 watcher.poll_now()
@@ -923,6 +949,76 @@ class EndToEndOrchestrationService:
 
         learning_event_ids = self._collect_learning_event_ids(executed_wf)
         return executed_wf, step_to_task, results, learning_event_ids
+
+    def _load_verified_history_evidence(self) -> "RoutingEvidenceProvider":
+        """Routing evidence from persisted `LearningEvent`s, counting only
+        *verified* successes (see `VerifiedHistoryEvidenceProvider`)."""
+        from app.engine.learning.evidence import build_verified_history_evidence_provider
+        from app.persistence.execution_repository import ExecutionHistoryRepository
+
+        try:
+            repo = ExecutionHistoryRepository()
+            records = self._db.scalars(
+                select(LearningEventRecord)
+                .order_by(LearningEventRecord.created_at.desc())
+                .limit(5000)
+            ).all()
+            events = [repo.record_to_domain(record) for record in records]
+            return build_verified_history_evidence_provider(events)
+        except Exception:
+            logger.exception("verified_history_evidence_unavailable")
+            from app.engine.routing.evidence import NullEvidenceProvider
+
+            return NullEvidenceProvider()
+
+    def _persisted_agents_by_task_key(
+        self,
+        workflow: Workflow,
+        step_to_task: dict[str, TaskSpec],
+        fallback: dict[str, str],
+    ) -> dict[str, str]:
+        rows = self._db.execute(
+            select(WorkflowStep.id, WorkflowStep.agent_type).where(
+                WorkflowStep.workflow_id == workflow.id
+            )
+        ).all()
+        updated = dict(fallback)
+        for step_id, agent_type in rows:
+            task = step_to_task.get(step_id)
+            if task is not None:
+                updated[task.key] = agent_type
+        return updated
+
+    def _build_failover(self) -> AgentFailover:
+        """Bounded, health-aware failover for this run. Alternatives come
+        from the existing `Router` over the *same* selected-agent pool."""
+        breakers = self._circuit_breakers
+        failover: AgentFailover
+
+        def select_alternative(task_key: str, current: str, avoid: frozenset[str]) -> str | None:
+            context = self._routing_contexts.get(task_key)
+            request = self._request
+            if context is None or request is None:
+                return None
+            candidates = self._candidate_provider.candidates()
+            if request.available_agent_types:
+                allowed = set(request.available_agent_types)
+                candidates = [c for c in candidates if _candidate_id(c) in allowed]
+            pool = frozenset(_candidate_id(c) for c in candidates)
+            excluded = set(avoid) | set(failover.unroutable_agents(pool))
+            decision = reroute(
+                self._router,
+                context.request,
+                candidates,
+                additionally_excluded_agent_types=sorted(excluded),
+            )
+            return decision.selected_agent_type
+
+        failover = AgentFailover(
+            select_alternative=select_alternative,
+            circuit_state=lambda agent: breakers.get_or_create(agent).snapshot().state,
+        )
+        return failover
 
     @staticmethod
     def _map_steps_to_tasks(
@@ -1620,10 +1716,22 @@ class EndToEndOrchestrationService:
         # Recovery workflows contain only a subset of the original plan.
         # Keep the latest actual step state for every original task, including
         # skipped, cancelled, and compensated steps with older passing attempts.
-        for step in workflow.steps:
-            task = step_to_task.get(step.id)
+        # Steps run on independent worker DB sessions, so `workflow.steps[*]
+        # .status` on this session is a stale snapshot (every step still
+        # PENDING/RUNNING). Read the authoritative persisted status columns
+        # instead -- a column query never returns identity-map-cached values.
+        persisted: dict[str, StepStatus] = {
+            row[0]: StepStatus(row[1])
+            for row in self._db.execute(
+                select(WorkflowStep.id, WorkflowStep.status).where(
+                    WorkflowStep.workflow_id == workflow.id
+                )
+            ).all()
+        }
+        for step_id, status in persisted.items():
+            task = step_to_task.get(step_id)
             if task is not None:
-                self._task_execution_statuses[task.key] = step.status
+                self._task_execution_statuses[task.key] = status
 
     @staticmethod
     def _determine_outcome(

@@ -67,7 +67,12 @@ def test_compile_workflow_create_carries_input_payload() -> None:
     workflow_create = compile_workflow_create(plan, {"a": "claude_code"})
     # The task's own payload is preserved verbatim; the compiler only adds
     # the scheduler's dependency-tracking keys.
-    assert workflow_create.steps[0].input_payload == {"x": 1, "task_key": "a", "depends_on": []}
+    assert workflow_create.steps[0].input_payload == {
+        "x": 1,
+        "task_key": "a",
+        "task_type": "code_generation",
+        "depends_on": [],
+    }
 
 
 def test_compile_workflow_create_is_deterministic() -> None:

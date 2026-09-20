@@ -6,7 +6,7 @@ import logging
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -25,6 +25,7 @@ from app.engine.exceptions import (
     WorkflowResumeConflictError,
 )
 from app.engine.executor import StepExecutionError, StepExecutionRequest
+from app.engine.orchestration.health import AgentFailover
 from app.engine.registry import ExecutorNotRegisteredError, ExecutorRegistry
 from app.models.enums import AttemptStatus, StepStatus, WorkflowStatus
 from app.models.step_attempt import StepAttempt
@@ -47,6 +48,9 @@ _DEFAULT_RECOVERY_TIMEOUT_SECONDS = 30.0
 _DEFAULT_RETRY_BASE_DELAY_SECONDS = 0.5
 _DEFAULT_RETRY_MAX_DELAY_SECONDS = 5.0
 
+if TYPE_CHECKING:
+    from app.engine.orchestration.health import AgentFailover
+
 _SYSTEM_ACTOR = "workflow_engine"
 
 # `StepExecutionError.error_type` values this engine itself raises with,
@@ -56,6 +60,11 @@ _SYSTEM_ACTOR = "workflow_engine"
 # this table.
 _ERROR_TYPE_TO_FAILURE_CATEGORY: dict[str, FailureCategory] = {
     "AGENT_EXECUTOR_NOT_REGISTERED": FailureCategory.INTERNAL_ERROR,
+    "AGENT_OUTPUT_ERROR": FailureCategory.PROVIDER_ERROR,
+    "AGENT_PROCESS_ERROR": FailureCategory.PROVIDER_ERROR,
+    "AGENT_UNAVAILABLE": FailureCategory.PROVIDER_ERROR,
+    "AGENT_AUTHENTICATION_ERROR": FailureCategory.AUTHENTICATION_FAILURE,
+    "AGENT_USAGE_LIMIT_ERROR": FailureCategory.RATE_LIMITED,
     "CIRCUIT_BREAKER_OPEN": FailureCategory.CIRCUIT_OPEN,
     "UNEXPECTED_ERROR": FailureCategory.INTERNAL_ERROR,
     "INVALID_EXECUTOR_OUTPUT": FailureCategory.VALIDATION_FAILURE,
@@ -206,6 +215,7 @@ class WorkflowEngine:
         )
         self._learning_persistence = learning_persistence
         self._verification_resolver = verification_resolver
+        self._failover: AgentFailover | None = None
 
     def _record_step_learning_event(
         self,
@@ -311,13 +321,19 @@ class WorkflowEngine:
         event_sink: Any = None,
         execution_id: str | None = None,
         event_sequence: Any = None,
+        failover: "AgentFailover | None" = None,
     ) -> tuple[Workflow, dict[str, dict[str, datetime]]]:
-        """Execute task graph concurrently using asyncio with real multi-agent parallelization."""
+        """Execute task graph concurrently using asyncio with real multi-agent parallelization.
+
+        With `failover`, a task whose agent fails for an agent-side runtime
+        reason is re-run on another eligible agent (strictly bounded, see
+        `AgentFailover`); the original failure is always emitted first."""
         import asyncio
         import contextlib
 
         from app.engine.orchestration.events import OrchestrationEvent, OrchestrationEventType
 
+        self._failover = failover
         workflow = workflow_service.get_workflow(self._db, workflow_id)
         if workflow is None:
             raise WorkflowNotFoundError(workflow_id)
@@ -440,6 +456,42 @@ class WorkflowEngine:
                     pass
 
         heartbeat_task = asyncio.create_task(_heartbeat_loop())
+
+        attempts_started: dict[str, int] = {}
+
+        async def _emit_health_change(change: Any) -> None:
+            if change is None:
+                return
+            await _emit_event(
+                OrchestrationEventType.AGENT_HEALTH_CHANGED,
+                agent_id=change.agent_type,
+                previous_agent_id=change.old.value,
+                new_agent_id=change.new.value,
+                status=change.new.value,
+                message=change.reason,
+            )
+
+        async def _reroute_step(
+            step: WorkflowStep, meta: dict[str, Any], new_agent: str, reason: str
+        ) -> None:
+            """Persist the agent change for `step` and announce it. The step
+            keeps its identity (dependencies, worktree, attempt history)."""
+            old_agent = step.agent_type
+            with self._db_lock:
+                self._db.refresh(step)
+                step.agent_type = new_agent
+                self._db.commit()
+            await _emit_event(
+                OrchestrationEventType.TASK_REROUTED,
+                workflow_id=workflow.id,
+                task_key=meta["task_key"],
+                agent_id=old_agent,
+                previous_agent_id=old_agent,
+                new_agent_id=new_agent,
+                reason_category="runtime_failure",
+                status="rerouted",
+                message=reason,
+            )
 
         try:
             while pending_steps or running_tasks:
@@ -571,6 +623,13 @@ class WorkflowEngine:
                             )
                         continue
 
+                    if self._failover is not None:
+                        pre = self._failover.before_start(
+                            task_key=meta["task_key"], agent_type=step.agent_type
+                        )
+                        if pre.new_agent_type is not None:
+                            await _reroute_step(step, meta, pre.new_agent_type, pre.reason)
+
                     pending_steps.pop(step_id)
                     last_waiting_reasons.pop(step_id, None)
                     active_agents.add(step.agent_type)
@@ -588,12 +647,13 @@ class WorkflowEngine:
                     task_timestamps[step.id] = {"start": datetime.now(UTC)}
 
                     # Emit STEP_STARTED live
+                    attempts_started[step_id] = attempts_started.get(step_id, 0) + 1
                     await _emit_event(
                         OrchestrationEventType.STEP_STARTED,
                         workflow_id=workflow.id,
                         task_key=meta["task_key"],
                         agent_id=step.agent_type,
-                        attempt_number=1,
+                        attempt_number=attempts_started[step_id],
                         status="working",
                     )
 
@@ -652,29 +712,57 @@ class WorkflowEngine:
                             workflow_id=workflow.id,
                             task_key=meta["task_key"],
                             agent_id=step.agent_type,
-                            attempt_number=1,
+                            attempt_number=attempts_started.get(step.id, 1),
                             status="completed",
                         )
+                        if self._failover is not None:
+                            await _emit_health_change(
+                                self._failover.on_step_success(step.agent_type)
+                            )
                     except Exception as exc:
                         logger.warning(
                             "async_step_execution_failed step_id=%s exc=%s", step.id, exc
                         )
-                        failed_keys.add(step.id)
-                        failed_keys.add(meta["task_key"])
-                        failed_step_encountered = True
-                        # Emit STEP_FAILED live
+                        failure_type = (
+                            exc.error_type
+                            if isinstance(exc, StepExecutionError)
+                            else "CIRCUIT_BREAKER_OPEN"
+                            if isinstance(exc, CircuitBreakerOpenError)
+                            else "unexpected_error"
+                        )
+                        reason = _safe_failure_reason(exc)
+                        # The original failure is always reported first.
                         await _emit_event(
                             OrchestrationEventType.STEP_FAILED,
                             workflow_id=workflow.id,
                             task_key=meta["task_key"],
                             agent_id=step.agent_type,
-                            attempt_number=1,
+                            attempt_number=attempts_started.get(step.id, 1),
                             status="failed",
-                            reason_category=getattr(exc, "error_type", None)
-                            if isinstance(exc, StepExecutionError)
-                            else "unexpected_error",
-                            message=_safe_failure_reason(exc),
+                            reason_category=failure_type,
+                            message=reason,
                         )
+                        decision = None
+                        if self._failover is not None:
+                            decision = self._failover.on_step_failure(
+                                task_key=meta["task_key"],
+                                agent_type=step.agent_type,
+                                error_type=failure_type,
+                                message=reason,
+                            )
+                            await _emit_health_change(decision.health_change)
+                        if decision is not None and decision.new_agent_type is not None:
+                            with self._db_lock:
+                                self._db.refresh(step)
+                                workflow_service.transition_step(
+                                    self._db, step.id, StepStatus.RETRYING
+                                )
+                            await _reroute_step(step, meta, decision.new_agent_type, reason)
+                            pending_steps[step.id] = step
+                            continue
+                        failed_keys.add(step.id)
+                        failed_keys.add(meta["task_key"])
+                        failed_step_encountered = True
 
             if failed_step_encountered or len(completed_keys) < len(steps):
                 final_wf = self._fail_workflow(
@@ -1030,7 +1118,20 @@ class WorkflowEngine:
                 if exc.retryable:
                     breaker.record_failure()
                 circuit_open_now = breaker.snapshot().state is CircuitState.OPEN
-                can_retry = exc.retryable and attempt_number < max_attempts and not circuit_open_now
+                # An agent-side runtime failure that can be handed to another
+                # agent is rerouted by the scheduler instead of burning more
+                # attempts (and breaker budget) on the runtime that just failed.
+                reroute_instead = self._failover is not None and self._failover.can_reroute(
+                    task_key=str((step.input_payload or {}).get("task_key", step.name)),
+                    agent_type=step.agent_type,
+                    error_type=exc.error_type,
+                )
+                can_retry = (
+                    exc.retryable
+                    and attempt_number < max_attempts
+                    and not circuit_open_now
+                    and not reroute_instead
+                )
                 logger.warning(
                     "step_execution_failed workflow_id=%s step_id=%s error_type=%s "
                     "retryable=%s attempt_number=%s",

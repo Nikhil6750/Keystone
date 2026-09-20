@@ -96,6 +96,7 @@ def compile_workflow_create(
                 input_payload={
                     **task.input_payload,
                     "task_key": task.key,
+                    "task_type": task.task_type,
                     "depends_on": list(task.depends_on),
                 },
                 max_attempts=max_attempts,

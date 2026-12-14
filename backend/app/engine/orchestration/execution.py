@@ -45,6 +45,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Protocol
 
+from app.adapters.cancellation import CancelScope, enter_scope
 from app.engine.manager.errors import ManagerError
 from app.engine.orchestration.errors import (
     InvalidOrchestrationRequestError,
@@ -57,7 +58,11 @@ from app.engine.orchestration.events import (
     OrchestrationEventSink,
     OrchestrationEventType,
 )
-from app.engine.orchestration.models import OrchestrationRequest, OrchestrationResult
+from app.engine.orchestration.models import (
+    OrchestrationOutcome,
+    OrchestrationRequest,
+    OrchestrationResult,
+)
 from app.engine.orchestration.service import EndToEndOrchestrationService
 from app.resilience.circuit_breaker import CircuitBreakerOpenError
 
@@ -191,6 +196,12 @@ class InMemoryOrchestrationExecutionStore:
         self._events: dict[str, list[OrchestrationEvent]] = {}
         self._subscribers: dict[str, list[asyncio.Queue[OrchestrationEvent | None]]] = {}
         self._lock = asyncio.Lock()
+        self._listeners: list[Callable[[OrchestrationEvent], None]] = []
+
+    def add_listener(self, listener: Callable[[OrchestrationEvent], None]) -> None:
+        """Synchronous, best-effort observer of every stored event (e.g. agent
+        health tracking). A failing listener never affects the execution."""
+        self._listeners.append(listener)
 
     async def create(self, execution_id: str) -> None:
         async with self._lock:
@@ -250,6 +261,12 @@ class InMemoryOrchestrationExecutionStore:
             if len(history) > self._max_event_history:
                 del history[: len(history) - self._max_event_history]
             subscribers = list(self._subscribers.get(event.execution_id, ()))
+
+        for listener in self._listeners:
+            try:
+                listener(event)
+            except Exception:  # noqa: BLE001 - observers are never load-bearing
+                logger.exception("orchestration_event_listener_failed")
 
         dead: list[asyncio.Queue[OrchestrationEvent | None]] = []
         for queue in subscribers:
@@ -334,6 +351,7 @@ class OrchestrationExecutionCoordinator:
         self._service_factory = service_factory
         self._require_workspace = require_workspace
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._scopes: dict[str, CancelScope] = {}
 
     async def start(self, request: OrchestrationRequest) -> str:
         """Create the execution record, emit `execution.accepted`, and
@@ -372,9 +390,11 @@ class OrchestrationExecutionCoordinator:
     ) -> None:
         await self._store.update_status(execution_id, OrchestrationExecutionStatus.RUNNING)
         cleanup: Callable[[], None] | None = None
+        scope = self._scopes.setdefault(execution_id, CancelScope(execution_id))
         try:
             service, cleanup = self._service_factory(request, self._store, sequence)
-            result = await service.orchestrate(request)
+            with enter_scope(scope):
+                result = await service.orchestrate(request)
         except Exception as exc:  # noqa: BLE001 - job-level failure, mapped to a safe summary
             logger.exception("orchestration_execution_failed execution_id=%s", execution_id)
             await self._store.set_error(execution_id, _safe_error_summary(exc))
@@ -398,10 +418,46 @@ class OrchestrationExecutionCoordinator:
                     logger.exception(
                         "orchestration_execution_cleanup_failed execution_id=%s", execution_id
                     )
-        # `service.orchestrate()` already emitted `execution.completed` as
-        # its own last act (using this same shared `sequence`) -- the
-        # coordinator only needs to persist the final result here.
+            self._scopes.pop(execution_id, None)
+        # `service.orchestrate()` already emitted `execution.completed` (or
+        # `execution.cancelled`) as its own last act (using this same shared
+        # `sequence`) -- the coordinator only needs to persist the result.
         await self._store.set_result(execution_id, result)
+        if result.outcome == OrchestrationOutcome.CANCELLED:
+            await self._store.update_status(execution_id, OrchestrationExecutionStatus.CANCELLED)
+
+    async def cancel(self, execution_id: str) -> bool:
+        """Request real cancellation of one running execution: every agent
+        process tree it started is killed, no further process may start, and
+        the pipeline winds down through its normal cleanup path (worktrees
+        removed, completed work preserved on its branch, the canonical
+        workspace untouched). Returns False if the execution is not running."""
+        task = self._tasks.get(execution_id)
+        if task is None or task.done():
+            return False
+        scope = self._scopes.setdefault(execution_id, CancelScope(execution_id))
+        killed = await asyncio.to_thread(scope.cancel)
+        logger.info(
+            "orchestration_execution_cancel_requested execution_id=%s processes_killed=%s",
+            execution_id,
+            killed,
+        )
+        return True
+
+    def cancel_all(self) -> int:
+        """Synchronously kill every running execution's agent processes
+        (backend shutdown). Returns how many executions were signalled."""
+        count = 0
+        for execution_id, task in list(self._tasks.items()):
+            if task.done():
+                continue
+            self._scopes.setdefault(execution_id, CancelScope(execution_id)).cancel()
+            count += 1
+        return count
+
+    def is_running(self, execution_id: str) -> bool:
+        task = self._tasks.get(execution_id)
+        return task is not None and not task.done()
 
     async def wait_for(self, execution_id: str, *, timeout: float | None = None) -> None:
         """Test/diagnostic helper only: await one execution's background

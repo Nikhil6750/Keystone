@@ -241,8 +241,7 @@ def get_quality_history(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
-                "At least one of execution_id, task_id, or workflow_id "
-                "query parameter is required."
+                "At least one of execution_id, task_id, or workflow_id query parameter is required."
             ),
         )
 

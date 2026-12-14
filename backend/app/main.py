@@ -3,6 +3,8 @@
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +23,9 @@ from app.api.routes.resilience import router as resilience_router
 from app.api.routes.runtime_connections import router as runtime_connections_router
 from app.api.routes.skills import router as skills_router
 from app.api.routes.workflows import router as workflows_router
+from app.assistant.auth import install_token_auth
+from app.assistant.routes import register_assistant
+from app.contracts.enums import AgentStatus as ContractAgentStatus
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.database.init_db import initialize_database
@@ -73,14 +78,51 @@ def _build_orchestration_service_factory(app: FastAPI) -> ServiceFactory:
             )
             merged_descriptors.update(bridge.get_descriptors())
 
+        status_service = getattr(app.state, "assistant_agent_status", None)
+        status_resolver = None
+        if request.planning_mode == "agent":
+            # Assistant runs: the route activated exactly the agents whose own
+            # CLI reported installed + signed in. Runtime evidence must take
+            # precedence over these discovery results, including planner failures.
+            activated = frozenset(request.available_agent_types)
+
+            def status_resolver(agent: str) -> ContractAgentStatus | None:
+                if status_service is not None and status_service.is_runtime_blocked(agent):
+                    return ContractAgentStatus.UNAVAILABLE
+                return ContractAgentStatus.AVAILABLE if agent in activated else None
+
         candidate_provider = RegistryCandidateProvider(
             registry=app.state.executor_registry,
             agent_types=tuple(request.available_agent_types),
             descriptors=merged_descriptors,
             connection_cache=app.state.agent_connection_cache,
             circuit_breakers=app.state.circuit_breaker_registry,
+            status_resolver=status_resolver,
         )
         manager_model: ManagerModel | None = getattr(app.state, "orchestration_manager_model", None)
+        assistant_kwargs: dict[str, Any] = {}
+        if request.planning_mode == "agent":
+            from app.assistant.planner import AgentTaskPlanner
+
+            executables = status_service.executables() if status_service is not None else {}
+            registry = app.state.executor_registry
+            assistant_kwargs = {
+                "check_sandbox_executable": settings.codex_executable,
+                "task_planner": AgentTaskPlanner(
+                    settings,
+                    executables={
+                        a: e for a, e in executables.items() if a in request.available_agent_types
+                    },
+                    on_unavailable=(
+                        status_service.record_runtime_problem
+                        if status_service is not None
+                        else None
+                    ),
+                ),
+                "repair_executor": lambda agent, step_request: registry.get(agent).execute(
+                    step_request
+                ),
+            }
         service = EndToEndOrchestrationService(
             db=db,
             registry=app.state.executor_registry,
@@ -95,6 +137,7 @@ def _build_orchestration_service_factory(app: FastAPI) -> ServiceFactory:
             quality_coordinator=getattr(app.state, "quality_coordinator", None),
             intelligence_builder=getattr(app.state, "intelligence_builder", None),
             enable_worktree_isolation=settings.worktree_isolation_enabled,
+            **assistant_kwargs,
         )
         return service, db.close
 
@@ -138,6 +181,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.orchestration_manager_model = None
     app.state.orchestration_execution_store = InMemoryOrchestrationExecutionStore()
+    from app.assistant.agents import AgentStatusService
+
+    app.state.assistant_agent_status = AgentStatusService(
+        state_path=Path(settings.assistant_health_path) if settings.assistant_health_path else None,
+        codex_model=settings.codex_model,
+    )
+    app.state.orchestration_execution_store.add_listener(
+        app.state.assistant_agent_status.observe_event
+    )
     app.state.orchestration_execution_coordinator = OrchestrationExecutionCoordinator(
         store=app.state.orchestration_execution_store,
         service_factory=_build_orchestration_service_factory(app),
@@ -193,6 +245,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     yield
     logger.info("%s shutting down", settings.app_name)
+    # Never leave agent CLIs running after the backend stops.
+    app.state.orchestration_execution_coordinator.cancel_all()
 
 
 app = FastAPI(
@@ -210,6 +264,7 @@ app.add_middleware(
 )
 
 register_exception_handlers(app)
+install_token_auth(app)
 
 app.include_router(health_router, prefix="/api/v1")
 app.include_router(workflows_router, prefix="/api/v1")
@@ -222,6 +277,7 @@ app.include_router(runtime_connections_router, prefix="/api/v1")
 app.include_router(skills_router, prefix="/api/v1")
 app.include_router(quality_router, prefix="/api/v1")
 app.include_router(intelligence_router, prefix="/api/v1")
+register_assistant(app)
 
 
 @app.get("/")

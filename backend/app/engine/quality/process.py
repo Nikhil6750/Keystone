@@ -55,13 +55,9 @@ ALLOWED_QUALITY_EXECUTABLES: Final = frozenset(
     }
 )
 
-_APPROVED_PYTHON_MODULES: Final = frozenset(
-    {"pytest", "unittest", "ruff", "mypy", "compileall"}
-)
+_APPROVED_PYTHON_MODULES: Final = frozenset({"pytest", "unittest", "ruff", "mypy", "compileall"})
 
-_APPROVED_NPX_PACKAGES: Final = frozenset(
-    {"eslint", "tsc", "prettier", "typescript"}
-)
+_APPROVED_NPX_PACKAGES: Final = frozenset({"eslint", "tsc", "prettier", "typescript"})
 
 _SAFE_ENV_VAR_NAMES: Final = frozenset(
     {
@@ -143,9 +139,7 @@ def resolve_and_validate_target_path(
     outside absolute path, or symlink escape.
     """
     if target_path is not None and not isinstance(target_path, (str, Path)):
-        raise QualitySecurityError(
-            "Invalid target_path: expected a string or filesystem path."
-        )
+        raise QualitySecurityError("Invalid target_path: expected a string or filesystem path.")
 
     raw_target = str(target_path).strip() if target_path is not None else default
     if not raw_target:

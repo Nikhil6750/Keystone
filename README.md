@@ -1,312 +1,151 @@
 # KeyStone
 
-**Adaptive Multi-Agent Engineering Platform**
+**Claude Code and Codex, working together, inside VS Code.**
 
-Bring the AI agents and models you already use. KeyStone turns them into a coordinated, verified engineering system. It provides one execution layer for subscribed coding agents and API models, with user-controlled teams, autonomous tool execution, isolated Git worktrees, bounded recovery, independent verification, integration, and routing evidence learned from verified results.
+KeyStone is a VS Code extension. Open a project, open the KeyStone view, and describe what you want. KeyStone plans the work, gives each task to Claude Code or Codex, runs independent tasks at the same time in isolated Git worktrees, checks the combined result, and only then writes it into your project as ordinary uncommitted changes you can review.
 
-## Why KeyStone
+There is no KeyStone account, website, or cloud service. KeyStone runs on your machine and uses the Claude Code and Codex CLIs you already have, signed in with your own accounts.
 
-Developers increasingly use several AI coding tools: Claude Code, Codex, other command-line agents, and API models such as those available through OpenRouter. Each normally runs as a separate system with its own execution context and result.
+## Requirements
 
-KeyStone gives them a common planning, routing, execution, verification, and integration layer. The user sets the goal and controls which agents are allowed; KeyStone coordinates the work and only reports verified success after required work has passed verification and been integrated.
+| | |
+| --- | --- |
+| VS Code | 1.85 or newer |
+| Python | 3.12 or newer, available as `py` (Windows), `python3` or `python`, for KeyStone's local engine |
+| Git | Any recent version. Projects must be Git repositories with at least one commit. |
+| Agents | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude`) and/or [Codex CLI](https://github.com/openai/codex) (`codex`), installed and signed in. One is enough; both is better. |
+
+Windows is the primary platform. macOS and Linux use the same code paths.
+
+## Install
+
+KeyStone is not published to the Marketplace. Install the packaged extension from a local build:
+
+```powershell
+cd vscode-extension
+npm ci
+npm --prefix webview ci
+npm run package          # builds and writes keystone-vscode-extension-<version>.vsix
+code --install-extension keystone-vscode-extension-0.2.4.vsix
+```
+
+Open a trusted Git project in regular VS Code and click **KeyStone** in the left Activity Bar. Reload the project window if VS Code asks after installation.
+
+On first use, KeyStone creates a private Python environment for its engine in VS Code's extension storage and installs its pinned dependencies with `pip`. That takes about a minute and needs network access once. If you want to use an interpreter you manage yourself, set `keystone.pythonPath`.
+
+## Using it
+
+1. Open the root of a trusted Git repository with at least one commit.
+2. Open **KeyStone** in the Activity Bar. The agent indicators show sign-in, execution readiness and any provider limit observed during a run. Click an indicator for details and actions.
+3. Type what you want and press **Enter** (**Shift+Enter** for a new line). Type `@` to reference files.
+
+During a run you see, inline in the conversation:
+
+- the plan, grouped by agent;
+- each task's real state: Queued, Waiting for dependency, Running, Reviewing, Integrating, Completed, Failed or Cancelled;
+- short activity lines, with full logs collapsed.
+
+When it finishes you get a summary: what was done, which agent did what, the files changed (click to open), the project checks that ran, and anything left unresolved. **Review changes** opens the Source Control view; **Retry failed tasks** and follow-up messages continue in the same conversation with its context.
+
+**Stop** cancels the run. Agent processes are terminated and nothing is written to your project.
+
+Conversations are saved per workspace. Use the history button to reopen or delete them.
+
+### Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `keystone.agents` | `auto` | `auto` uses every ready agent. `claude_code` or `codex` limits KeyStone to one. |
+| `keystone.codexModel` | empty | Sets the Codex CLI model for planning and task execution. Leave blank to use the CLI configuration. Restart the engine after changing this setting. |
+| `keystone.runProjectChecks` | `true` | Run the project's own test, typecheck, lint and build scripts on the combined result before applying it. |
+| `keystone.pythonPath` | empty | Advanced: the Python 3.12+ interpreter for the engine. |
 
 ## How it works
 
 ```text
-Existing subscriptions                 API models
-Claude Code / Codex / ...              OpenRouter
-             \                            /
-              \                          /
-                         KeyStone
-                            |
-                   Goal + user controls
-                            |
-                    Planning / routing
-                            |
-                 Autonomous execution
-                            |
-                  Isolated Git worktrees
-                            |
-                   Tests + verification
-                            |
-                       Integration
-                            |
-                   VERIFIED_SUCCESS
-                            |
-               Learn from verified results
+VS Code extension (TypeScript host + React webview)
+        |  loopback HTTP + server-sent events, per-window bearer token
+        v
+KeyStone engine (Python, one process per VS Code window)
+        |
+        |-- plan      an installed agent plans read-only; deterministic fallback
+        |-- assign    Claude Code: architecture, frontend, refactors
+        |             Codex: backend, tests, debugging, review
+        |-- execute   one Git worktree per task, up to one task per agent at a time,
+        |             dependencies respected
+        |-- recover   agent failure (unavailable, signed out, usage limit, crash)
+        |             -> the task moves to the other agent; bounded retries
+        |-- verify    each task must change what it was asked to change;
+        |             the project's own checks run on the combined result;
+        |             one bounded repair pass if they fail
+        `-- deliver   all-or-nothing, as uncommitted changes in your working tree
 ```
 
-The planner turns the goal into a task graph with dependencies. The router assigns eligible agents, execution occurs in per-task worktrees, and quality gates verify the resulting files. KeyStone integrates the result into the working repository only after the required tasks succeed and verification passes.
+- **Agents** run through their real CLIs: `claude -p --output-format json` and `codex exec --json`, with the prompt on stdin. KeyStone never reads, copies or stores their credentials. It asks each CLI for its own version and sign-in status, and reports what the CLI reports.
+- Agents work in separate Git worktrees under `.keystone/worktrees/`. Delivery leaves the index and branch tip in place. KeyStone keeps a recoverable branch if it detects a delivery conflict or the candidate fails verification.
+- **Exit code 0 is not success.** A task counts as done only when it changed files and its result was integrated. The run is *Completed* only when the required tasks succeeded, the project checks passed, and the result was applied. Otherwise it is reported as *Partial*, *Blocked* or *Failed*, and says why.
+- Project checks include existing `package.json` scripts (`typecheck`, `lint`, `test`, `build`), Python tests (pytest or unittest), `cargo test` and `go test`. They run in the Codex CLI's command sandbox without using a model call. KeyStone reports changed or newly added package scripts for manual review.
+- **When an agent is unavailable**, KeyStone runs in single-agent mode and says so. If neither agent is available, it stops before starting and explains what to fix.
+- **The engine** listens on `127.0.0.1` only, on a random port, and requires a random token generated for each VS Code window. It exits when its VS Code window closes.
 
-## What is working today
+## Troubleshooting
 
-| Area | Current behavior |
+| What you see | What to do |
 | --- | --- |
-| Claude Code | Local CLI runtime with a headless readiness check and non-interactive execution. It has reached `VERIFIED_SUCCESS` in a real run. |
-| Codex | Local CLI adapter using non-interactive JSONL execution in a writable task workspace. Readiness is checked before selection. |
-| Antigravity | Local CLI adapter with a safe unattended probe. Installation or authentication alone is insufficient; it is excluded unless the probe can execute in the assigned directory and create the expected artifact. |
-| Gemini CLI | An execution adapter and readiness path exist. Availability and capabilities depend on the locally installed and authenticated runtime. |
-| OpenRouter | A real API execution agent with a bounded KeyStone tool loop. It can also be selected as the manager/planner with `--manager openrouter`. Execution readiness requires a successful tool-call probe from the configured model. |
-| Selection | `AUTO`, `PREFERRED`, and `LOCKED` modes constrain the eligible execution pool. |
-| Planning | Goals are decomposed into concrete tasks with explicit dependencies and declared file targets. Independent, non-overlapping tasks can run concurrently. |
-| Isolation | Production execution uses per-task Git worktrees and a candidate integration worktree. |
-| Health and recovery | Runtime failures update health state. Rerouting is bounded and considers readiness, circuit state, prior attempts, and the user-allowed pool. |
-| Verification | Tests and other applicable quality gates run independently of the executing agent. Required tasks, verification, and final integration must all succeed before `VERIFIED_SUCCESS`. |
-| Integration | Verified task commits are integrated into the candidate result and then into the working repository. An integration conflict is a failure, not a success. |
-| CLI | The current interface is a small command-oriented CLI with `run`, `agents`, and `providers`. Default output is concise; `--verbose` exposes technical detail. |
-| Learning | Execution and verification outcomes are stored as verified-history evidence. The router can use that evidence when ranking agents inside the allowed pool. |
+| *KeyStone needs Python 3.12 or newer, and none was found.* | Install Python 3.12+ or set `keystone.pythonPath`, then run **KeyStone: Restart Engine**. |
+| An agent shows *Signed out* | Click it, or run **KeyStone: Sign In to Claude Code / Codex**, finish sign-in in the terminal, then **Recheck**. |
+| An agent shows *Usage limited* | That provider's limit was reached. KeyStone uses the other agent until it is available again. |
+| Codex reports a model your account cannot use | Set **KeyStone: Codex Model** to an account-supported model and run **KeyStone: Restart Engine**. `gpt-6-astra` was verified with Codex CLI 0.155.1 on the release test account. |
+| *This folder is not a Git repository* | KeyStone needs Git to keep your work safe. Use the offered action to run `git init` (it asks first), or open a repository. |
+| A run is *Blocked* with a preserved branch | The result was not applied (a check failed, or it would have overwritten your changes). Inspect the branch, or use **Apply unverified changes…** after reviewing it. |
 
-Readiness is based on what a runtime can actually do. KeyStone does not mark an agent ready merely because its executable is installed, and it does not invent a model name when the runtime or configuration has not reported one.
+**KeyStone: Show Logs** opens the KeyStone output channel. Secrets are redacted from it.
 
-## Real proof
+## Command-line interface
 
-A real OpenRouter execution has completed successfully with:
-
-- **Model:** `inclusionai/ling-3.0-flash-vl:free`
-- **Command:**
-
-  ```powershell
-  keystone run "Create hello.py that prints Hello from OpenRouter and add a test." --mode locked --agents openrouter
-  ```
-
-In that run, KeyStone verified OpenRouter as execution-ready, created three goal-specific tasks, and assigned them to the configured model. The model used KeyStone tools to write `hello.py` and `test_hello.py`, read the files, run the tests, inspect the Git diff and status, and complete the task work. KeyStone's separate quality checks passed, the changes were integrated, and the final result was `VERIFIED_SUCCESS`.
-
-Claude Code has separately reached `VERIFIED_SUCCESS` in a real KeyStone run, including successful verification and integration into the canonical repository.
-
-These are execution proofs, not claims that every provider model or local runtime has the same capabilities. Readiness is checked for the selected runtime and configuration.
-
-## Quick start
-
-KeyStone currently runs from a local checkout. It requires Python 3.12 or newer. The repository lockfile is managed with [uv](https://docs.astral.sh/uv/).
+The engine also has a command-line interface. It can use additional runtimes, such as OpenRouter, which the extension does not use:
 
 ```powershell
-cd C:\path\to\KeyStone\backend
-python -m pip install uv
+cd backend
 uv sync --frozen
-.\.venv\Scripts\Activate.ps1
-keystone --help
+uv run keystone agents --verify
+uv run keystone run "Fix the failing tests." --mode locked --agents claude
 ```
 
-On macOS or Linux, activate the environment with `source .venv/bin/activate`. The examples below assume that environment is active; `uv run keystone ...` from `backend` is equivalent.
-
-From any Git repository:
-
-```powershell
-cd C:\path\to\project
-keystone agents --verify
-keystone providers
-```
-
-To use OpenRouter, configure a key and model without placing the secret in the repository:
-
-```powershell
-$env:OPENROUTER_API_KEY="..."
-$env:OPENROUTER_MODEL="inclusionai/ling-3.0-flash-vl:free"
-
-keystone run "Build a small API with tests." --mode locked --agents openrouter
-```
-
-Other supported selection examples:
-
-```powershell
-# One local subscribed agent
-keystone run "Fix the failing tests." --mode locked --agents claude
-
-# A user-controlled team; routing and recovery stay inside this team
-keystone run "Build a realtime web app." --mode preferred --agents claude,openrouter
-
-# Let KeyStone select from ready agents
-keystone run "Improve this project and add tests." --mode auto
-```
-
-Use `keystone agents --verify` to perform live readiness checks. `keystone providers` shows the manager/provider configuration and model identity available from current configuration.
-
-## Modes
-
-| Mode | Selection rule | Recovery rule |
-| --- | --- | --- |
-| `AUTO` | KeyStone selects from healthy, ready, allowed agents. | It may reroute to another eligible agent. |
-| `PREFERRED` | The user supplies the allowed team with `--agents`. KeyStone ranks only that team. | It may reroute only within that team. |
-| `LOCKED` | Exactly one execution agent must be selected. | No silent substitution or cross-agent failover. |
-
-Verified historical performance can influence ranking inside the allowed pool. It does not override the user's team or lock, and it is not model retraining.
-
-The current CLI excludes Antigravity from the default `AUTO` pool. It can be opted in with `--exclude none`, but it is still eligible only when its live readiness probe passes.
-
-## Execution model
-
-KeyStone keeps three identities separate:
-
-- **Agent runtime:** the executable or API adapter doing the work, such as Claude Code, Codex, Antigravity, Gemini CLI, or the OpenRouter runtime.
-- **Provider:** the service behind that runtime, such as Anthropic, OpenAI, Google, or OpenRouter.
-- **Model:** the actual model identifier, when current configuration or runtime metadata reports it reliably.
-
-A runtime name does not prove a provider or model identity. KeyStone reports a configured or observed model when it has one and otherwise leaves the identity unknown/default rather than fabricating it.
-
-OpenRouter participates as an execution agent when the configured model passes a real readiness probe that requires a valid tool call. Once selected, the model works through KeyStone's bounded tool runtime inside its assigned worktree.
-
-## OpenRouter tool execution
-
-The OpenRouter execution agent can call:
-
-- `list_files`
-- `read_file`
-- `write_file`
-- `search_files`
-- `run_command`
-- `run_tests`
-- `git_diff`
-
-File operations resolve paths inside the assigned KeyStone worktree. Traversal and symlink escapes outside that worktree are rejected, and `.git` and `.keystone` are protected. Commands use an allowlist, run without a shell, enforce argument and path checks, and have time and output bounds. The overall model/tool loop is also bounded.
-
-Verification remains separate from model execution: a model saying that work succeeded does not make it verified.
-
-This confinement is not a full operating-system sandbox. Spawned programs are constrained by KeyStone's command and path controls, but a permitted program can have capabilities beyond file-tool confinement. Use an OS sandbox or container when the threat model requires process-level isolation.
-
-## Learning from verified outcomes
-
-KeyStone records execution outcomes and their independent verification outcomes. Its router can use this verified execution history as evidence when ranking otherwise eligible agents.
-
-The central rule is:
-
-```text
-API success != verified success
-```
-
-Failed, timed-out, or verification-failed attempts do not become positive routing evidence. Work that completes and passes verification can improve future routing evidence. This is evidence-based routing from verified outcomes, not training or fine-tuning the underlying models.
-
-## Failure and recovery
-
-```text
-Agent failure
-    -> health state changes
-    -> bounded reroute, when the selected mode allows it
-    -> the same task continues with another eligible agent
-    -> task dependencies remain enforced
-```
-
-KeyStone distinguishes conditions such as quota limits, authentication failures, unavailable runtimes, degraded health, and an open circuit. Recovery excludes the failed attempt and is capped; it cannot loop indefinitely. A dependent task does not run after a required dependency fails. `LOCKED` mode has no alternative-agent failover.
-
-## CLI experience
-
-Default output focuses on the goal and result:
-
-```text
-KEYSTONE
-
-Using: OpenRouter · <model>
-Mode: Locked
-
-> Build ...
-
-Planning...
-✓ 3 tasks
-
-● ...
-✓ ... Done
-
-Verifying...
-✓ Verified
-Integrating...
-✓ Integrated
-
-VERIFIED_SUCCESS
-```
-
-Add `--verbose` to `keystone run` for provider and model details, worktree paths, attempt numbers, routing and recovery decisions, and detailed verification and integration information.
-
-## What KeyStone adds
-
-Individual coding agents generally execute one session at a time. KeyStone adds a shared layer for:
-
-- existing subscribed coding agents and API models
-- user-controlled teams and selection boundaries
-- task decomposition and multi-agent orchestration
-- health-aware, bounded failover
-- isolated task execution in Git worktrees
-- independent quality checks and verification
-- integration guarded by verified success
-- evidence-based routing from verified outcomes
-
-## Current limitations
-
-- Antigravity safe unattended execution is environment-dependent. It is excluded unless its headless readiness probe passes in a throwaway working directory.
-- Gemini CLI has an adapter, but readiness and behavior depend on the installed, authenticated runtime and have not been established as a universal capability.
-- Provider and model capabilities vary. OpenRouter execution requires a configured model that genuinely passes the tool-call probe.
-- KeyStone's API-model command confinement is not a full operating-system sandbox.
-- Some model names are known only from runtime configuration until the runtime reports actual model metadata.
-- The current CLI is command-oriented. A persistent interactive shell or terminal UI is not part of the current product.
-- A ready runtime can still encounter quota, authentication, network, or provider failures during execution; bounded recovery applies only when another eligible agent is allowed.
-
-## Architecture
-
-```text
-CLI
- |
- v
-Team / provider configuration
- |
- v
-Planner / task graph
- |
- v
-Router + verified-history evidence
- |
- v
-Execution adapters
- |
- v
-Per-task Git worktrees
- |
- v
-Quality / verification
- |
- v
-Integration
- |
- v
-Learning evidence
-```
-
-The backend is under `backend/`, the optional web client is under `frontend/`, and the VS Code extension is under `vscode-extension/`. The command-line runtime is the documented product path here.
+See [backend/DEVELOPMENT.md](backend/DEVELOPMENT.md).
 
 ## Development and testing
 
-Backend development uses the locked environment in `backend/`:
-
 ```powershell
+# Engine
 cd backend
 uv sync --frozen
-uv run pytest
-uv run ruff check .
+uv run pytest            # full backend suite
+uv run ruff check app tests
+uv run ruff format --check app tests
 uv run mypy app
+
+# Extension
+cd vscode-extension
+npm ci; npm --prefix webview ci
+npm run typecheck
+npm test                 # host unit tests (node:test) + webview tests (vitest)
+npm run test:host        # real VS Code Extension Development Host + real engine + real agents
 ```
 
-To run the backend API during development:
+For development, the extension uses `backend/.venv` from the checkout when it exists. Press **F5** in `vscode-extension` to launch an Extension Development Host.
 
-```powershell
-cd backend
-Copy-Item .env.example .env
-uv run uvicorn app.main:app --reload
-```
+`npm run test:host` starts a real VS Code with an isolated profile against a throw-away Git repository and performs real agent runs. It uses your Claude Code and Codex sign-ins and counts against their usage.
 
-The API listens on `http://localhost:8000`; `GET /api/v1/health` is its liveness endpoint.
+See the [release certification](docs/FINAL_CERTIFICATION_REPORT.md) and the [three-minute demo](docs/DEMO_GUIDE.md).
 
-The repository also contains a frontend. Its local development commands are:
+## Limitations
 
-```powershell
-cd frontend
-npm ci
-npm run dev
-```
-
-For the full local service stack:
-
-```powershell
-docker compose up -d
-```
-
-Validation combines focused unit and integration tests with real runtime proofs. The engine must not return `VERIFIED_SUCCESS` while required work is unresolved, verification has failed, or final integration has conflicted. See [backend/DEVELOPMENT.md](backend/DEVELOPMENT.md) for backend workflow details.
+- KeyStone is only as available as the agents behind it. Provider usage limits, sign-in expiry and model availability are reported, not worked around.
+- Automatic project checks require a Codex CLI with command sandbox support even when Claude Code is the selected provider. The Windows release was verified with CLI 0.155.1. Checks need their project dependencies available locally.
+- KeyStone uses the first project in a multi-root workspace. Open a repository on its own to work on it directly.
+- Very large tasks are bounded by each agent CLI's own timeouts and limits.
+- `frontend/` and the Docker compose stack are older, optional parts of the repository and are not used by the extension.
 
 ## License
 

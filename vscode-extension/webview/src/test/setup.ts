@@ -1,14 +1,27 @@
 import '@testing-library/jest-dom/vitest';
 
-// The real `acquireVsCodeApi()` only exists inside a VS Code webview host,
-// as a global function (not a `Window` property -- see `services/vscodeApi.ts`).
-// Provide a minimal, inert stand-in so components that touch
-// `vscodeApi` (via `ExtensionContext`) can render under jsdom.
-const globalScope = globalThis as unknown as { acquireVsCodeApi?: () => unknown };
-if (typeof globalScope.acquireVsCodeApi !== 'function') {
-  globalScope.acquireVsCodeApi = () => ({
-    postMessage: () => undefined,
-    setState: () => undefined,
-    getState: () => undefined,
-  });
+// `acquireVsCodeApi()` only exists inside a VS Code webview. This stand-in
+// records every message the UI posts to the extension host so tests can
+// assert on real user intents.
+export const posted: unknown[] = [];
+let state: unknown;
+
+const globalScope = globalThis as unknown as {
+  acquireVsCodeApi?: () => unknown;
+  __keystonePosted?: unknown[];
+};
+globalScope.__keystonePosted = posted;
+globalScope.acquireVsCodeApi = () => ({
+  postMessage: (message: unknown) => {
+    posted.push(message);
+  },
+  setState: (next: unknown) => {
+    state = next;
+  },
+  getState: () => state,
+});
+
+// jsdom lacks these; the composer uses them.
+if (!window.requestAnimationFrame) {
+  window.requestAnimationFrame = (cb: FrameRequestCallback) => window.setTimeout(() => cb(Date.now()), 0);
 }

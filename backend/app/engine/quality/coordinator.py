@@ -153,8 +153,7 @@ class QualityFactoryCoordinator:
                 skill_id=context.skill_id or (skill.skill_id if skill else None),
                 skill_version=context.skill_version or (skill.version if skill else None),
                 profile_id=(
-                    plan.profile_id
-                    or (effective_profile.profile_id if effective_profile else None)
+                    plan.profile_id or (effective_profile.profile_id if effective_profile else None)
                 ),
                 gate_results=(),
                 verdict=empty_verdict,

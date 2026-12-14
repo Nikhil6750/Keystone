@@ -27,7 +27,7 @@ never invented here -- see `STATIC_AGENT_DESCRIPTORS` for the descriptors
 this codebase's own `app.adapters.types.AgentType` enum already implies.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -220,6 +220,11 @@ class RegistryCandidateProvider:
     descriptors: dict[str, AgentDescriptor] | None = None
     connection_cache: AgentConnectionCache | None = None
     circuit_breakers: CircuitBreakerRegistry | None = None
+    # Optional authority on availability that takes precedence over the
+    # connection cache (the VS Code assistant path: agents the run activated
+    # after their own CLI reported installed + signed in). `None` from the
+    # resolver means "no opinion" and falls back to the cache.
+    status_resolver: Callable[[str], AgentStatus | None] | None = None
 
     def candidates(self) -> list[CandidateAgent]:
         descriptors = self.descriptors if self.descriptors is not None else STATIC_AGENT_DESCRIPTORS
@@ -262,6 +267,10 @@ class RegistryCandidateProvider:
         return True
 
     def _status_for(self, agent_type: str, fallback_key: object) -> AgentStatus:
+        if self.status_resolver is not None:
+            resolved = self.status_resolver(agent_type)
+            if resolved is not None:
+                return resolved
         if self.connection_cache is None:
             return AgentStatus.UNKNOWN
         state = self.connection_cache.get(agent_type)

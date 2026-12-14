@@ -129,9 +129,7 @@ class QualityPlanCompiler:
     ) -> list[QualityGateSpec]:
         """Generate baseline quality gates for recognized environments."""
         gates: list[QualityGateSpec] = []
-        is_python = not languages or any(
-            lang.lower() in ("python", "py") for lang in languages
-        )
+        is_python = not languages or any(lang.lower() in ("python", "py") for lang in languages)
         is_js_ts = any(
             lang.lower() in ("javascript", "typescript", "node", "js", "ts") for lang in languages
         )

@@ -331,6 +331,7 @@ class WorkflowEngine:
         import asyncio
         import contextlib
 
+        from app.adapters.cancellation import current_scope as current_cancel_scope
         from app.engine.orchestration.events import OrchestrationEvent, OrchestrationEventType
 
         self._failover = failover
@@ -496,6 +497,29 @@ class WorkflowEngine:
         try:
             while pending_steps or running_tasks:
                 scheduled_any = False
+                cancel_scope = current_cancel_scope()
+                if cancel_scope is not None and cancel_scope.cancelled and pending_steps:
+                    # Real cancellation: never start another task. Steps that
+                    # never ran end SKIPPED; running ones are being killed.
+                    for step_id, step in list(pending_steps.items()):
+                        pending_steps.pop(step_id)
+                        meta = step_meta[step_id]
+                        failed_keys.add(step_id)
+                        failed_keys.add(meta["task_key"])
+                        with self._db_lock:
+                            workflow_service.transition_step(self._db, step.id, StepStatus.SKIPPED)
+                        await _emit_event(
+                            OrchestrationEventType.STEP_FAILED,
+                            workflow_id=workflow.id,
+                            task_key=meta["task_key"],
+                            agent_id=step.agent_type,
+                            status="cancelled",
+                            reason_category="cancelled",
+                            message="not run: execution was cancelled",
+                        )
+                    failed_step_encountered = True
+                    if not running_tasks:
+                        break
                 for step_id, step in list(pending_steps.items()):
                     meta = step_meta[step_id]
                     deps = meta["depends_on"]
@@ -565,6 +589,31 @@ class WorkflowEngine:
                             )
                         break
 
+                    if self._failover is not None:
+                        pre = self._failover.before_start(
+                            task_key=meta["task_key"], agent_type=step.agent_type
+                        )
+                        if pre.new_agent_type is not None:
+                            await _reroute_step(step, meta, pre.new_agent_type, pre.reason)
+                        elif self._failover.blocks_execution(step.agent_type):
+                            pending_steps.pop(step_id)
+                            failed_keys.update((step_id, meta["task_key"]))
+                            with self._db_lock:
+                                workflow_service.transition_step(
+                                    self._db, step.id, StepStatus.SKIPPED
+                                )
+                            failed_step_encountered = True
+                            await _emit_event(
+                                OrchestrationEventType.STEP_FAILED,
+                                workflow_id=workflow.id,
+                                task_key=meta["task_key"],
+                                agent_id=step.agent_type,
+                                status="failed",
+                                reason_category="agent_unavailable",
+                                message=pre.reason,
+                            )
+                            continue
+
                     if step.agent_type in active_agents:
                         if last_waiting_reasons.get(step_id) != "agent_busy":
                             last_waiting_reasons[step_id] = "agent_busy"
@@ -622,13 +671,6 @@ class WorkflowEngine:
                                 status="waiting",
                             )
                         continue
-
-                    if self._failover is not None:
-                        pre = self._failover.before_start(
-                            task_key=meta["task_key"], agent_type=step.agent_type
-                        )
-                        if pre.new_agent_type is not None:
-                            await _reroute_step(step, meta, pre.new_agent_type, pre.reason)
 
                     pending_steps.pop(step_id)
                     last_waiting_reasons.pop(step_id, None)
@@ -743,7 +785,10 @@ class WorkflowEngine:
                             message=reason,
                         )
                         decision = None
-                        if self._failover is not None:
+                        cancel_scope = current_cancel_scope()
+                        if self._failover is not None and not (
+                            cancel_scope is not None and cancel_scope.cancelled
+                        ):
                             decision = self._failover.on_step_failure(
                                 task_key=meta["task_key"],
                                 agent_type=step.agent_type,

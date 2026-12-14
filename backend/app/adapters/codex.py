@@ -10,6 +10,7 @@ stream ending in an `item.completed` event whose item is an `agent_message`.
 """
 
 import json
+import re
 from typing import Any
 
 from app.adapters.base import build_agent_result
@@ -23,6 +24,8 @@ from app.adapters.exceptions import (
     AgentAuthenticationError,
     AgentOutputError,
     AgentPermissionError,
+    AgentProcessError,
+    AgentUnavailableError,
     AgentUsageLimitError,
 )
 from app.adapters.local_cli import LocalCLIAdapter
@@ -34,6 +37,66 @@ _AUTH_STATUS_MAX_OUTPUT_CHARACTERS = 2000
 # Event `type` values that, per Codex's documented JSON event stream, may
 # carry the final user-visible agent message. Checked in order.
 _MESSAGE_ITEM_TYPES = ("agent_message", "assistant_message")
+
+# Codex reports a model the signed-in account may not use as
+# `model_not_found` / "... model is not supported when using Codex with a
+# ChatGPT account". That is a local configuration problem (the `model` in
+# ~/.codex/config.toml), not something a retry can fix.
+_MODEL_UNAVAILABLE_MARKERS = ("model_not_found", "model is not supported", "does not exist")
+_MODEL_NAME = re.compile(r"[Tt]he '([^']{1,80})' model")
+_ERROR_MESSAGE_LIMIT = 300
+
+
+def _error_text(value: Any) -> str:
+    """The human-readable message inside a Codex error payload, which may
+    be a plain string, a dict, or a JSON-encoded provider error."""
+    if isinstance(value, dict):
+        inner = value.get("error")
+        if isinstance(inner, dict | str):
+            text = _error_text(inner)
+            if text:
+                return text
+        message = value.get("message")
+        code = value.get("code")
+        text = _error_text(message) if message is not None else ""
+        if isinstance(code, str) and code and code not in text:
+            text = f"{text} ({code})" if text else code
+        return text
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("{"):
+            try:
+                return _error_text(json.loads(stripped))
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return stripped
+    return ""
+
+
+def codex_error_messages(stdout: str) -> list[str]:
+    """Messages of the `error` / `turn.failed` events in a Codex JSONL
+    stream, in order, de-duplicated."""
+    messages: list[str] = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "error":
+            text = _error_text(event.get("message", event))
+        elif kind == "turn.failed":
+            text = _error_text(event.get("error", event))
+        else:
+            continue
+        if text and text not in messages:
+            messages.append(text)
+    return messages
 
 
 class CodexAdapter(LocalCLIAdapter):
@@ -58,7 +121,7 @@ class CodexAdapter(LocalCLIAdapter):
 
         for event in events:
             if event.get("type") == "error":
-                message = str(event.get("message", "codex reported an error"))
+                message = _error_text(event.get("message")) or "codex reported an error"
                 self._classify_and_raise(message)
 
         message_text = _extract_final_message(events)
@@ -78,9 +141,26 @@ class CodexAdapter(LocalCLIAdapter):
             extra_metadata={"provider_session_id": thread_id},
         )
 
+    def _classify_failed_process(self, error: AgentProcessError) -> None:
+        """`codex exec --json` reports why a turn failed as `error` /
+        `turn.failed` events on stdout; its stderr only says "Reading prompt
+        from stdin...". Recover the real reason (classified, bounded)."""
+        messages = codex_error_messages(error.stdout)
+        if messages:
+            self._classify_and_raise(messages[-1])
+
     @staticmethod
     def _classify_and_raise(text: str) -> None:
         """Best-effort classification of the provider's sanitized error text."""
+        lowered = text.lower()
+        if any(marker in lowered for marker in _MODEL_UNAVAILABLE_MARKERS) and "model" in lowered:
+            match = _MODEL_NAME.search(text)
+            model = f"'{match.group(1)}'" if match else "the configured model"
+            raise AgentUnavailableError(
+                f"Codex is set to use {model}, which your account cannot use. "
+                "Set KeyStone's Codex Model setting (KEYSTONE_CODEX_MODEL) to a supported model, "
+                "or check the model in ~/.codex/config.toml."
+            )
         if looks_like_authentication_failure(text):
             raise AgentAuthenticationError(
                 "Codex reported an authentication failure. Run `codex login` locally."
@@ -89,7 +169,7 @@ class CodexAdapter(LocalCLIAdapter):
             raise AgentUsageLimitError("Codex reported a usage or rate limit.")
         if looks_like_permission_failure(text):
             raise AgentPermissionError("Codex requires a sandbox/approval only a human can grant.")
-        raise AgentOutputError(f"codex reported an error: {text.strip()[:200]}")
+        raise AgentOutputError(f"codex reported an error: {text.strip()[:_ERROR_MESSAGE_LIMIT]}")
 
     def check_authentication(self) -> AuthenticationStatus:
         """Run `codex login status` and classify its minimal text status."""

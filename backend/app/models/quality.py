@@ -162,14 +162,10 @@ class QualityRunRecord(Base):
             else QualityVerdictStatus.REJECTED
         )
         blocking = tuple(
-            r
-            for r in gate_results
-            if r.required and r.status is not QualityGateStatus.PASSED
+            r for r in gate_results if r.required and r.status is not QualityGateStatus.PASSED
         )
         advisory = tuple(
-            r
-            for r in gate_results
-            if not r.required and r.status is not QualityGateStatus.PASSED
+            r for r in gate_results if not r.required and r.status is not QualityGateStatus.PASSED
         )
         return QualityVerdict(
             verdict_id=f"verdict-{self.run_id}",
@@ -249,9 +245,7 @@ class QualityGateResultRecord(Base):
         UniqueConstraint("run_id", "gate_id", name="uq_quality_gate_result_run_gate"),
     )
 
-    id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
-    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     run_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     execution_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     task_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)

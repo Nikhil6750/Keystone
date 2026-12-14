@@ -263,9 +263,7 @@ def test_quality_verified_success_and_rejection_tracked_separately_from_executio
     task_reliability = query.get_task_reliability(task_type="code_generation")
     assert task_reliability.quality_rejection_count == 1
 
-    failures = query.get_failure_history(
-        category=FailureAttributionCategory.QUALITY_GATE_FAILURE
-    )
+    failures = query.get_failure_history(category=FailureAttributionCategory.QUALITY_GATE_FAILURE)
     assert len(failures) == 1
     assert failures[0].is_known is True
     assert "qrun-" in failures[0].evidence_ids[0]

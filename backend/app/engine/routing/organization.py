@@ -50,8 +50,14 @@ class AgentOrganizationCompiler:
         tasks: list[CompiledTaskNode],
         candidates: list[CandidateAgent],
         constraints: RoutingConstraints | None = None,
+        pinned_agents: dict[str, str] | None = None,
     ) -> TeamAssignment:
-        """Assemble an agent team for the given tasks from available candidates."""
+        """Assemble an agent team for the given tasks from available candidates.
+
+        `pinned_agents` maps task ids to a planner-proposed agent. A pin is
+        honoured only when that agent is in the *eligible* pool (available,
+        circuit not open); it never grants eligibility. Otherwise the Router
+        decides, exactly as without a pin."""
         if not tasks:
             return TeamAssignment()
 
@@ -143,6 +149,12 @@ class AgentOrganizationCompiler:
                     adjusted_candidates.sort(key=lambda x: (-x[0], -x[1], x[2]))
                     selected = adjusted_candidates[0][2]
                     fallback_order = [c[2] for c in adjusted_candidates[1:]]
+
+            pinned = (pinned_agents or {}).get(task.task_id)
+            eligible_ids = {c.descriptor.agent_type for c in eligible_candidates}
+            if pinned and pinned in eligible_ids and pinned != selected:
+                fallback_order = [a for a in [selected, *fallback_order] if a and a != pinned]
+                selected = pinned
 
             assignments[task.task_id] = TaskAssignment(
                 task_id=task.task_id,

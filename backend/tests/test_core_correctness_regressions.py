@@ -80,8 +80,11 @@ async def test_real_quality_checks_and_isolated_dependencies_pass(db_session, tm
     executor = PythonArtifactExecutor()
     quality = QualityFactoryCoordinator()
     service = _service(
-        db_session, executor=executor, enable_worktree_isolation=True,
-        quality_coordinator=quality, recovery_policy=_no_recovery(),
+        db_session,
+        executor=executor,
+        enable_worktree_isolation=True,
+        quality_coordinator=quality,
+        recovery_policy=_no_recovery(),
     )
     result = await service.orchestrate(_request(str(root), goal="Create answer.py returning 42"))
     assert result.outcome == OrchestrationOutcome.VERIFIED_SUCCESS
@@ -101,8 +104,10 @@ async def test_node_quality_runner_matches_workspace_evidence(db_session, tmp_pa
     root = tmp_path / "repo"
     root.mkdir()
     service = _service(
-        db_session, executor=WorkspaceWritingExecutor(passing=True),
-        enable_worktree_isolation=True, quality_coordinator=QualityFactoryCoordinator(),
+        db_session,
+        executor=WorkspaceWritingExecutor(passing=True),
+        enable_worktree_isolation=True,
+        quality_coordinator=QualityFactoryCoordinator(),
         recovery_policy=_no_recovery(),
     )
     result = await service.orchestrate(_request(str(root)))
@@ -116,8 +121,11 @@ async def test_bad_or_missing_evidence_still_blocks_integration(db_session, tmp_
     root = tmp_path / "repo"
     root.mkdir()
     service = _service(
-        db_session, executor=PythonArtifactExecutor(mode), enable_worktree_isolation=True,
-        quality_coordinator=QualityFactoryCoordinator(), recovery_policy=_no_recovery(),
+        db_session,
+        executor=PythonArtifactExecutor(mode),
+        enable_worktree_isolation=True,
+        quality_coordinator=QualityFactoryCoordinator(),
+        recovery_policy=_no_recovery(),
     )
     result = await service.orchestrate(_request(str(root), goal="Create answer.py returning 42"))
     assert result.outcome != OrchestrationOutcome.VERIFIED_SUCCESS
@@ -155,8 +163,10 @@ async def test_final_canonical_merge_failure_prevents_success(db_session, tmp_pa
     root = tmp_path / "repo"
     root.mkdir()
     service = _service(
-        db_session, executor=PythonArtifactExecutor(canonical=root),
-        enable_worktree_isolation=True, quality_coordinator=QualityFactoryCoordinator(),
+        db_session,
+        executor=PythonArtifactExecutor(canonical=root),
+        enable_worktree_isolation=True,
+        quality_coordinator=QualityFactoryCoordinator(),
         recovery_policy=_no_recovery(),
     )
     result = await service.orchestrate(_request(str(root), goal="Create answer.py returning 42"))

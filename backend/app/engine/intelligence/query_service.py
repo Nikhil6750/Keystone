@@ -173,9 +173,7 @@ class EngineeringIntelligenceQueryService:
         )
         status_counts = Counter(g.status for g in gates)
         failed_gate_types = Counter(
-            g.metadata.get("gate_type", "unknown")
-            for g in gates
-            if g.status in ("FAILED", "ERROR")
+            g.metadata.get("gate_type", "unknown") for g in gates if g.status in ("FAILED", "ERROR")
         )
         return QualityGateIntelligence(
             task_type=task_type,

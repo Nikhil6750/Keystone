@@ -23,6 +23,7 @@ why).
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -69,6 +70,35 @@ class OrchestrationRequest(BaseModel):
     recovery_context: ManagerRecoveryContext | None = None
     knowledge_query: str | None = None
     workspace_root: str | None = None
+    # --- Assistant (VS Code) path; defaults preserve every legacy behavior ---
+    # Never `git init`/baseline-commit the user's folder implicitly.
+    allow_repository_init: bool = True
+    # Refuse to run (rather than fall back to the shared directory) when
+    # task worktree isolation is unavailable.
+    require_isolation: bool = False
+    # "merge": legacy merge commit into the checked-out branch.
+    # "working_tree": deliver as uncommitted working-tree edits.
+    integration_mode: Literal["merge", "working_tree"] = "merge"
+    # "deterministic": the template Planner; "agent": an installed coding
+    # agent proposes the task graph (validated; deterministic fallback).
+    planning_mode: Literal["deterministic", "agent"] = "deterministic"
+    # Run detected project checks on the integrated result before delivery.
+    integration_checks: bool = False
+    # Bounded follow-up context (earlier turns' summaries) -- untrusted data.
+    conversation_context: str | None = Field(default=None, max_length=12000)
+    # Workspace-relative paths the user explicitly referenced.
+    references: list[str] = Field(default_factory=list, max_length=50)
+
+    @field_validator("references")
+    @classmethod
+    def _references_relative(cls, value: list[str]) -> list[str]:
+        for ref in value:
+            if not ref.strip() or len(ref) > 500:
+                raise ValueError("references must be non-empty and at most 500 characters")
+            parts = ref.replace("\\", "/").split("/")
+            if ref.startswith(("/", "\\")) or (len(ref) > 1 and ref[1] == ":") or ".." in parts:
+                raise ValueError(f"reference must be workspace-relative: {ref!r}")
+        return value
 
     @field_validator("request_id")
     @classmethod
@@ -152,6 +182,33 @@ class OrchestrationResult:
     issue_codes: tuple[str, ...] = ()
     quality_run_id: str | None = None
     quality_verdict_status: str | None = None
+    # Assistant-path delivery facts (all optional; legacy callers never set them).
+    preserved_branch: str | None = None
+    files_applied: tuple[str, ...] = ()
+    integration_checks: tuple["IntegrationCheckResult", ...] = ()
+    planner: str | None = None
+    task_changes: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    workflow_ids: tuple[str, ...] = ()
 
 
-__all__ = ["OrchestrationOutcome", "OrchestrationRequest", "OrchestrationResult"]
+@dataclass(frozen=True)
+class IntegrationCheckResult:
+    """One project check KeyStone ran itself on the integrated result.
+    `status` is passed/failed/error/skipped; `output_tail` is a bounded,
+    redacted excerpt for the user (never sent back to a provider verbatim
+    without the same bounds)."""
+
+    name: str
+    command: str
+    status: str
+    exit_code: int | None = None
+    duration_seconds: float = 0.0
+    output_tail: str = ""
+
+
+__all__ = [
+    "IntegrationCheckResult",
+    "OrchestrationOutcome",
+    "OrchestrationRequest",
+    "OrchestrationResult",
+]

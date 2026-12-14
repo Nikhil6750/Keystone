@@ -214,14 +214,10 @@ class QualityVerdict:
         # Only genuine PASSED satisfies a required gate.
         # FAILED, ERROR, SKIPPED, or any non-PASSED status blocks acceptance.
         blocking = tuple(
-            r
-            for r in results
-            if r.required and r.status is not QualityGateStatus.PASSED
+            r for r in results if r.required and r.status is not QualityGateStatus.PASSED
         )
         advisory = tuple(
-            r
-            for r in results
-            if not r.required and r.status is not QualityGateStatus.PASSED
+            r for r in results if not r.required and r.status is not QualityGateStatus.PASSED
         )
 
         if not results:

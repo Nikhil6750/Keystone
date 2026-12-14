@@ -256,9 +256,7 @@ def get_skill_reliability(
 ) -> SkillReliabilitySchema:
     """Deterministic reliability signal for one skill (optionally scoped to
     a version and/or task type)."""
-    obs = svc.get_skill_reliability(
-        skill_id, skill_version, task_type=task_type, since=since
-    )
+    obs = svc.get_skill_reliability(skill_id, skill_version, task_type=task_type, since=since)
     return SkillReliabilitySchema(
         skill_id=obs.skill_id,
         skill_version=obs.skill_version,

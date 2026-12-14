@@ -175,10 +175,14 @@ class EngineeringIntelligenceGraphBuilder:
 
                 for step in sorted(workflow.steps, key=lambda s: s.position):
                     task = step_to_task.get(step.id) if step_to_task else None
-                    task_type = task.task_type if task is not None else (
-                        step.input_payload.get("task_type")
-                        if isinstance(step.input_payload, dict)
-                        else None
+                    task_type = (
+                        task.task_type
+                        if task is not None
+                        else (
+                            step.input_payload.get("task_type")
+                            if isinstance(step.input_payload, dict)
+                            else None
+                        )
                     )
                     skill_id = (
                         step.input_payload.get("skill_id")
@@ -422,9 +426,7 @@ class EngineeringIntelligenceGraphBuilder:
             )
         )
 
-        outcome_node_id = _node_id(
-            IntelligenceNodeType.OUTCOME, f"{attempt.id}:{status_value}"
-        )
+        outcome_node_id = _node_id(IntelligenceNodeType.OUTCOME, f"{attempt.id}:{status_value}")
         upsert_node(
             IntelligenceNode(
                 node_id=outcome_node_id,
@@ -488,9 +490,7 @@ class EngineeringIntelligenceGraphBuilder:
         upsert_node: Callable[[IntelligenceNode], None],
         upsert_edge: Callable[[IntelligenceEdge], None],
     ) -> None:
-        recovering_attempt_node_id = _node_id(
-            IntelligenceNodeType.ATTEMPT, recovering_attempt.id
-        )
+        recovering_attempt_node_id = _node_id(IntelligenceNodeType.ATTEMPT, recovering_attempt.id)
         recovery_node_id = _node_id(
             IntelligenceNodeType.RECOVERY_ATTEMPT,
             f"{failed_attempt_node_id}->{recovering_attempt.id}",

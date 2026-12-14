@@ -1,8 +1,8 @@
 {
   "name": "keystone-vscode-extension",
-  "displayName": "Keystone AI Orchestrator",
-  "description": "Keystone AI Agent Orchestration Platform - VS Code Extension Foundation",
-  "version": "0.1.4",
+  "displayName": "KeyStone",
+  "description": "Claude Code and Codex, working together: KeyStone plans your request, runs both agents in parallel on isolated copies, verifies the combined result and applies it to your project.",
+  "version": "0.2.4",
   "publisher": "keystone-ai",
   "repository": {
     "type": "git",
@@ -12,20 +12,27 @@
     "vscode": "^1.85.0"
   },
   "categories": [
+    "AI",
+    "Programming Languages",
     "Other"
   ],
   "activationEvents": [
-    "onCommand:keystone.openWorkspace",
     "onView:keystone.sidebarView"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "KeyStone needs a trusted repository to run coding agents and project checks."
+    }
+  },
   "main": "./dist/extension.js",
   "contributes": {
     "viewsContainers": {
       "activitybar": [
         {
           "id": "keystone-activitybar",
-          "title": "Keystone",
-          "icon": "$(layers)"
+          "title": "KeyStone",
+          "icon": "media/keystone.svg"
         }
       ]
     },
@@ -34,29 +41,134 @@
         {
           "type": "webview",
           "id": "keystone.sidebarView",
-          "name": "Keystone Explorer"
+          "name": "KeyStone"
         }
       ]
     },
     "commands": [
       {
-        "command": "keystone.openWorkspace",
-        "title": "Keystone: Open Workspace",
-        "category": "Keystone"
+        "command": "keystone.newConversation",
+        "title": "New Conversation",
+        "category": "KeyStone",
+        "icon": "$(add)"
+      },
+      {
+        "command": "keystone.showHistory",
+        "title": "Conversation History",
+        "category": "KeyStone",
+        "icon": "$(history)"
+      },
+      {
+        "command": "keystone.openSettings",
+        "title": "Settings",
+        "category": "KeyStone",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "keystone.stop",
+        "title": "Stop Current Run",
+        "category": "KeyStone"
+      },
+      {
+        "command": "keystone.focus",
+        "title": "Ask KeyStone",
+        "category": "KeyStone"
+      },
+      {
+        "command": "keystone.showLogs",
+        "title": "Show Logs",
+        "category": "KeyStone"
+      },
+      {
+        "command": "keystone.restartEngine",
+        "title": "Restart Engine",
+        "category": "KeyStone"
+      },
+      {
+        "command": "keystone.refreshAgents",
+        "title": "Recheck Claude Code and Codex",
+        "category": "KeyStone"
+      },
+      {
+        "command": "keystone.connectClaude",
+        "title": "Sign In to Claude Code",
+        "category": "KeyStone"
+      },
+      {
+        "command": "keystone.connectCodex",
+        "title": "Sign In to Codex",
+        "category": "KeyStone"
       }
     ],
-    "configuration": {
-      "title": "Keystone",
-      "properties": {
-        "keystone.engine.command": {
-          "type": "string",
-          "default": "",
-          "description": "Command used to auto-start the local Keystone backend engine when it is not already running (e.g. \"uv run uvicorn app.main:app --host 127.0.0.1 --port 8000\"). Never run through a shell -- split on whitespace and executed directly. Left empty (the default), Keystone never guesses a backend location; it reports the engine as unconfigured instead of silently doing nothing."
+    "menus": {
+      "view/title": [
+        {
+          "command": "keystone.newConversation",
+          "when": "view == keystone.sidebarView",
+          "group": "navigation@1"
         },
-        "keystone.engine.cwd": {
+        {
+          "command": "keystone.showHistory",
+          "when": "view == keystone.sidebarView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "keystone.openSettings",
+          "when": "view == keystone.sidebarView",
+          "group": "more@0"
+        },
+        {
+          "command": "keystone.showLogs",
+          "when": "view == keystone.sidebarView",
+          "group": "more@1"
+        },
+        {
+          "command": "keystone.restartEngine",
+          "when": "view == keystone.sidebarView",
+          "group": "more@2"
+        },
+        {
+          "command": "keystone.refreshAgents",
+          "when": "view == keystone.sidebarView",
+          "group": "more@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "KeyStone",
+      "properties": {
+        "keystone.agents": {
           "type": "string",
+          "enum": [
+            "auto",
+            "claude_code",
+            "codex"
+          ],
+          "enumDescriptions": [
+            "Use every ready agent; KeyStone assigns tasks automatically (recommended).",
+            "Use only Claude Code.",
+            "Use only Codex."
+          ],
+          "default": "auto",
+          "description": "Which agents KeyStone may use."
+        },
+        "keystone.runProjectChecks": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run the project's own test, typecheck, lint and build scripts on the combined result before applying it."
+        },
+        "keystone.codexModel": {
+          "type": "string",
+          "scope": "machine",
           "default": "",
-          "description": "Working directory the engine command above is run from (e.g. the Keystone backend checkout's \"backend\" folder). Required alongside keystone.engine.command for auto-start to activate."
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,99})?$",
+          "description": "Codex model override for KeyStone planning and execution. Leave blank to use the Codex CLI configuration. Restart KeyStone after changing it."
+        },
+        "keystone.pythonPath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Advanced: Python 3.12+ interpreter for the KeyStone engine. Leave empty to set one up automatically."
         }
       }
     }
@@ -69,15 +181,27 @@
     "build:extension": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p ./",
     "build": "npm run build:webview && npm run build:extension",
     "verify:package": "node scripts/verify-package.js",
-    "package": "npm run build && npm run verify:package && vsce package",
+    "package": "npm run build && npm run bundle:backend && npm run verify:package && vsce package --no-dependencies",
+    "typecheck": "tsc -p ./ --noEmit && npm --prefix webview run typecheck",
+    "test": "npm run test:unit && npm --prefix webview run test",
+    "test:unit": "node -e \"require('fs').rmSync('out-test',{recursive:true,force:true})\" && tsc -p ./tsconfig.test.json && node --test \"out-test/test/unit/*.test.js\"",
+    "bundle:backend": "node scripts/bundle-backend.js",
     "install:vscode": "powershell -ExecutionPolicy Bypass -File scripts/install-vscode.ps1",
-    "typecheck": "tsc -p ./ && npm --prefix webview run typecheck",
-    "test": "npm --prefix webview run test"
+    "test:host": "node -e \"require('fs').rmSync('out-host',{recursive:true,force:true})\" && npm run build && tsc -p ./tsconfig.host.json && node out-host/test/host/runHost.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
+    "@vscode/test-electron": "^2.5.2",
     "@vscode/vsce": "^3.2.1",
     "typescript": "^5.3.0"
-  }
+  },
+  "keywords": [
+    "claude",
+    "codex",
+    "agents",
+    "multi-agent",
+    "orchestration"
+  ],
+  "license": "SEE LICENSE IN LICENSE"
 }

@@ -115,6 +115,9 @@ class Settings(BaseSettings):
     )
 
     # --- Codex ---
+    assistant_health_path: str | None = Field(
+        default=None, validation_alias="KEYSTONE_ASSISTANT_HEALTH_PATH"
+    )
     # Live-verified against Codex CLI 0.146.0. Always uses non-interactive JSONL
     # execution, an ephemeral session, and a workspace-write sandbox so unattended
     # coding steps can edit their validated workspace. The prompt is sent via stdin;
@@ -122,6 +125,12 @@ class Settings(BaseSettings):
     # explicitly skips that check.
     codex_enabled: bool = Field(default=False, validation_alias="KEYSTONE_CODEX_ENABLED")
     codex_executable: str = Field(default="codex", validation_alias="KEYSTONE_CODEX_EXECUTABLE")
+    codex_model: str | None = Field(
+        default=None,
+        max_length=100,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+        validation_alias="KEYSTONE_CODEX_MODEL",
+    )
     codex_arguments: list[str] = Field(
         default_factory=lambda: [
             "exec",
@@ -237,13 +246,25 @@ class Settings(BaseSettings):
             max_output_characters=self.agent_max_output_characters,
         )
 
-    def codex_profile(self) -> CLIProfile:
+    def codex_profile(self, *, read_only: bool = False) -> CLIProfile:
         """Build and validate the Codex CLI profile. Raises `ValueError` if invalid."""
+        arguments = self.codex_arguments
+        if read_only:
+            arguments = [
+                "exec",
+                "--json",
+                "--ephemeral",
+                "--sandbox",
+                "read-only",
+                "--skip-git-repo-check",
+            ]
+        if self.codex_model is not None:
+            arguments = [*arguments, "--model", self.codex_model]
         return create_cli_profile(
             agent_type="codex",
             enabled=self.codex_enabled,
             executable=self.codex_executable,
-            arguments=self.codex_arguments,
+            arguments=arguments,
             input_mode=self.codex_input_mode,
             output_mode=self.codex_output_mode,
             timeout_seconds=self._resolve_timeout(self.codex_timeout_seconds),

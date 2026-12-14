@@ -143,8 +143,17 @@ def _run_bounded(
 ) -> "subprocess.CompletedProcess[str]":
     """`subprocess.run(capture_output=True, text=True)` with a timeout that
     really terminates the whole process tree and never blocks afterwards."""
+    from app.adapters.cancellation import ExecutionCancelledError, current_scope
+
+    scope = current_scope()
+    if scope is not None:
+        scope.check()
     # Own process group (Windows) / session (POSIX) so the tree can be killed.
     creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+    if os.name == "nt":
+        # Agent CLIs are console programs: never flash a console window when
+        # the backend itself runs without one (VS Code extension host).
+        creationflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
     process = subprocess.Popen(  # noqa: S603 - argv list, shell=False
         command,
         stdin=subprocess.PIPE if input is not None else stdin,
@@ -159,6 +168,9 @@ def _run_bounded(
         creationflags=creationflags,
         start_new_session=os.name != "nt",
     )
+    if scope is not None:
+        scope.set_killer(_kill_process_tree)
+        scope.register(process)  # kills + raises if cancelled in the meantime
     try:
         stdout, stderr = process.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -169,6 +181,13 @@ def _run_bounded(
     except BaseException:
         _kill_process_tree(process)
         raise
+    finally:
+        if scope is not None:
+            scope.unregister(process)
+    if scope is not None and scope.cancelled:
+        # Killed by `CancelScope.cancel()`: never report a killed process's
+        # partial output as a normal (or merely failed) result.
+        raise ExecutionCancelledError("execution was cancelled")
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 

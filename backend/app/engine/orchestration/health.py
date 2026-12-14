@@ -186,6 +186,14 @@ class AgentFailover:
         chosen = self._select(task_key, agent_type, avoid)
         return chosen is not None and chosen not in avoid and self.is_routable(chosen)
 
+    def blocks_execution(self, agent_type: str) -> bool:
+        """Failures that cannot be cleared by an automatic in-run attempt."""
+        return self.tracker.state(agent_type) in (
+            AgentHealth.QUOTA_LIMITED,
+            AgentHealth.AUTH_REQUIRED,
+            AgentHealth.UNAVAILABLE,
+        )
+
     def _pick(self, task_key: str, agent_type: str) -> str | None:
         if self.reroute_count(task_key) >= self._max:
             return None

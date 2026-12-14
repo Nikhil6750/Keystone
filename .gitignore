@@ -68,3 +68,7 @@ Thumbs.db
 /artifacts/linkedin-verification/
 /work/
 
+out-test/
+out-host/
+vscode-extension/backend/
+*.vsix
